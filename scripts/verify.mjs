@@ -15,7 +15,7 @@ assert(candidates.includes("package.json") && candidates.includes("src/audit.mjs
 const allowed = /^(?:\.git(?:ignore|attributes)|[^/]+\.(?:cmd|mjs|md)|package\.json|frontend\/(?:upstream\.json|LocalHistory\.tsx|timeline\.patch)|docs\/[^/]+\.(?:md|txt)|(?:src|scripts|test)\/(?:[^/]+\/)*[^/]+\.(?:mjs|cjs|tsx))$/;
 const secret = /(?:["'](?:access_token|refresh_token|api_key|token|authorization)["']\s*:\s*["'][^"']{20,}|BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY|(?:^|\s)sk-[a-zA-Z0-9_-]{25,}|(?:ghp_|github_pat_)[a-zA-Z0-9_]{20,}|msg_[0-9a-f]{32,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Z]:[\\/]Users[\\/](?!<))/im;
 for (const file of candidates) {
-  assert(allowed.test(file), "发现未列入交付清单的文件，请先核查 " + file);
+  assert(allowed.test(file) || file === "scripts/DesktopLauncher.cs", "发现未列入交付清单的文件，请先核查 " + file);
   const path = join(root, file);
   if (existsSync(path)) {
     const info = lstatSync(path);

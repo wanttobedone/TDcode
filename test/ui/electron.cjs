@@ -105,6 +105,8 @@ async function run() {
   protocol.handle("t3code", req => {
     const loc = new URL(req.url);
     if (loc.host !== "app" || req.method !== "GET") return new Response(null, { status: 403 });
+    if (loc.pathname === "/prefs.html")
+      return new Response("<!doctype html><title>Prefs</title>", { headers: { "Content-Type": types[".html"] } });
     // 原生对照行与虚构日志共用一份正文，避免两处样例各自改动后失去可比性。
     if (loc.pathname === "/formats.json")
       return new Response(JSON.stringify({ ask, weekly, assets, archive }), { headers: { "Content-Type": types[".json"] } });
@@ -133,6 +135,22 @@ async function run() {
           });
           win.webContents.on("render-process-gone", () => fail(new Error("渲染进程提前退出")));
           win.on("page-title-updated", async (_event, title) => {
+            if (title === "pause-other") {
+              const other = new BrowserWindow({ show:false, webPreferences:{ sandbox:true, nodeIntegration:false } });
+              try {
+                await other.loadURL("t3code://app/prefs.html");
+                const removed = await other.webContents.executeJavaScript(`(() => {
+                  const keys = Object.keys(localStorage).filter(k => k.startsWith("local-history.v1."));
+                  if (keys.length !== 1 || !/^local-history[.]v1[.][0-9a-f]{64}$/.test(keys[0]) ||
+                    localStorage.getItem(keys[0]) !== "1") return false;
+                  localStorage.removeItem(keys[0]);
+                  return true;
+                })()`);
+                assert(removed, "本机开关应只含编号摘要和启用标记");
+                await win.webContents.executeJavaScript('document.title="paused-other"');
+              } catch (error) { fail(error); }
+              finally { other.destroy(); }
+            }
             if (title === "capture") {
               try {
                 if (shot) {

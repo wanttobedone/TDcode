@@ -11,6 +11,7 @@
     "test:desktop": "node scripts/test-session.mjs --desktop",
     "inspect": "node inspect.mjs",
     "start": "node start.mjs",
+    "shortcuts": "node scripts/shortcuts.mjs",
     "build": "node scripts/build.mjs",
     "check:upstream": "node scripts/check-upstream.mjs",
     "verify": "node scripts/verify.mjs"

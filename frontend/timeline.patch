@@ -141,8 +141,38 @@ index f9966196..d99ed9ed 100644
      const { className, style: _style, width, height, ...imageProps } = props;
      const authoredSizeStyle = authoredImageSizeStyle(width, height);
      const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 00df0acc..34f759ba 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -199,6 +199,7 @@ import {
+   isThreadTriageAction,
+   threadActionRequiresOperate,
+ } from "./threadActionMenu.logic";
++import { canSyncLocalHistory, syncLocalHistory } from "./chat/LocalHistory";
+ import { closeThreadPopout, isThreadPoppedOut, threadPopoutsSupported } from "../threadPopoutStore";
+ import { popOutThread } from "../threadPopoutActions";
+ import {
+@@ -3376,6 +3377,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           api.contextMenu.show(
+             buildSidebarThreadMenuItems(
+               {
++                canSyncHistory: canSyncLocalHistory(threadRef),
+                 canOperate: readEnvironmentScope(
+                   threadRef.environmentId,
+                   AuthOrchestrationOperateScope,
+@@ -3501,6 +3503,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           case "continue-elsewhere":
+             openThreadHandoffDialog(threadRef);
+             return;
++          case "sync-session":
++            await syncLocalHistory(threadRef, messages);
++            return;
+           case "regenerate-title": {
+             if (isRegeneratingTitle) return;
+             const toast = titleRegenerationToast(
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index f496f184..5149187b 100644
+index f496f184..90f22008 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
 @@ -38,6 +38,12 @@ import {
@@ -174,23 +204,22 @@ index f496f184..5149187b 100644
    pendingApprovals = EMPTY_PENDING_APPROVALS,
    heldApprovalRequestIds,
    respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
-@@ -794,7 +802,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -794,7 +802,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
      toolCallVisibility,
      revealedMessageId,
    });
 -  const rows = useStableRows(rawRows, listIdentityKey);
 +  const stableRows = useStableRows(rawRows, listIdentityKey);
-+  const localHistory = useLocalHistory(
++  const rows = useLocalHistory(
 +    localHistoryRef,
 +    stableRows,
 +    isWorking || isCompacting || isRevertingCheckpoint,
 +    latestRun?.runId ?? null,
 +  );
-+  const rows = localHistory.rows;
    // A long turn can page its user message out; that thread opens at the end like any other.
    const anchorLastUserMessage =
      openAtLastUserMessage &&
-@@ -838,6 +853,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -838,6 +852,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
        (candidate) => candidate.kind === "message" && candidate.message.id === messageId,
      );
      return row?.kind === "message" &&
@@ -198,15 +227,7 @@ index f496f184..5149187b 100644
        row.message.role === "assistant" &&
        !row.message.streaming &&
        row.message.text.trim()
-@@ -1904,6 +1920,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
-   return (
-     <TooltipProvider>
-       {activityAnnouncer}
-+      {localHistory.bar}
-       <MarkdownFindContext value={findActive}>
-         <TimelineRowActivityCtx value={activityState}>
-           <TooltipScrollDismissArea
-@@ -2146,6 +2163,7 @@ function getItemType(item: MessagesTimelineRow) {
+@@ -2146,6 +2161,7 @@ function getItemType(item: MessagesTimelineRow) {
  }
  
  const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
@@ -214,7 +235,7 @@ index f496f184..5149187b 100644
    const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
    const isWorkLogEvent =
      row.kind === "event" &&
-@@ -2160,7 +2178,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+@@ -2160,7 +2176,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
      (row.kind === "work-toggle" || row.kind === "work-live" || row.kind === "thinking") &&
      row.expanded === true;
  
@@ -223,7 +244,7 @@ index f496f184..5149187b 100644
      <div
        className={cn(
          isWorkLogRow || isWorkLogEvent
-@@ -2194,7 +2212,10 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+@@ -2194,7 +2210,10 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
          row.kind === "message" || row.kind === "assistant-meta" ? row.message.id : undefined
        }
        data-message-role={row.kind === "message" ? row.message.role : undefined}
@@ -234,7 +255,7 @@ index f496f184..5149187b 100644
        {isWorkLogRow ? (
          <WorkLogBlock
            continues={row.continuesWorkLog}
-@@ -2238,6 +2259,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+@@ -2238,6 +2257,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
        {row.kind === "event" ? <V2EventTimelineRow row={row} /> : null}
      </div>
    );
@@ -308,3 +329,94 @@ index 83285b43..0b147290 100644
          <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
        )}
        {!message.streaming && (
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 67aee61e..d16c3d13 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -23,6 +23,7 @@ export type ThreadActionMenuId =
+   | GroupMenuId
+   | "rename"
+   | "regenerate-title"
++  | "sync-session"
+   | "mark-unread"
+   | "organize"
+   | "hand-off"
+@@ -123,6 +124,7 @@ export interface ThreadActionMenuState {
+   readonly isRegeneratingTitle: boolean;
+   /** Archive rejects attached providers, so disable it while running. */
+   readonly isRunning: boolean;
++  readonly canSyncHistory?: boolean;
+   /** The server marks unread against the latest run's completion, so in-flight runs cannot be. */
+   readonly hasCompletedRun: boolean;
+   readonly supports: {
+@@ -170,6 +172,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
+     "new-thread-on-branch",
+     "project-settings",
+     "mark-unread",
++    "sync-session",
+     "share-guest",
+     "copy",
+     "copy-path",
+@@ -481,6 +484,15 @@ export function buildSidebarThreadMenuItems(
+             },
+           ]
+         : []),
++      ...(state.canSyncHistory
++        ? [
++            {
++              id: "sync-session" as const,
++              label: resolve(msg("同步会话")),
++              disabled: state.isRunning,
++            },
++          ]
++        : []),
+       ...submenuOrSingle(
+         {
+           id: "organize",
+@@ -622,6 +634,16 @@ export function buildThreadActionMenuItems(
+           },
+         ]
+       : []),
++    ...(state.canSyncHistory
++      ? [
++          {
++            id: "sync-session" as const,
++            label: resolve(msg("同步会话")),
++            icon: "refresh-cw",
++            disabled: state.isRunning,
++          },
++        ]
++      : []),
+     ...(state.hasCompletedRun && !state.isRunning
+       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
+       : []),
+diff --git a/apps/web/src/hooks/useThreadActionMenu.ts b/apps/web/src/hooks/useThreadActionMenu.ts
+index 592fdee0..3e686884 100644
+--- a/apps/web/src/hooks/useThreadActionMenu.ts
++++ b/apps/web/src/hooks/useThreadActionMenu.ts
+@@ -8,6 +8,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
+ import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
++import { canSyncLocalHistory, syncLocalHistory } from "../components/chat/LocalHistory";
+ import {
+   type AtomCommandResult,
+   isAtomCommandInterrupted,
+@@ -151,6 +152,7 @@ export function useThreadActionMenu(input: {
+     const wasPoppedOut = isThreadPoppedOut(threadRef);
+     const items = buildThreadActionMenuItems(
+       {
++        canSyncHistory: canSyncLocalHistory(threadRef),
+         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+         canTriage: threadTriagePermitted(threadRef.environmentId),
+         canFind: onFind !== undefined,
+@@ -319,6 +321,9 @@ export function useThreadActionMenu(input: {
+         case "rename":
+           onStartRename?.();
+           return;
++        case "sync-session":
++          await syncLocalHistory(threadRef, m);
++          return;
+         case "regenerate-title": {
+           if (isRegeneratingTitle) return;
+           const toast = titleRegenerationToast(

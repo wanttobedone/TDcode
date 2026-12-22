@@ -11,6 +11,8 @@ const shell = {
   getPrimaryPasteEnabled: () => false, getLocalEnvironmentEnabled: () => true,
   getLocalEnvironmentBootstraps: () => [settings.target],
   getHostEnvironmentId: async () => settings.environment,
+  showContextMenu: items => ipcRenderer.invoke("fixture-context-menu",
+    items.map(({id,label,disabled}) => ({id,label,disabled}))),
   getLocalEnvironmentBearerToken: () => ipcRenderer.invoke("fixture-bearer"),
   getClientSettings: empty, setClientSettings: empty, getConnectionCatalog: empty, setConnectionCatalog: ok,
   getWindowZoomFactor: () => 1, getDatabaseMigrationProgress: empty, listPendingSnapShots: async () => [],

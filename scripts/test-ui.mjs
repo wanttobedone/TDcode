@@ -38,7 +38,7 @@ const source = readFileSync(join(root, "frontend", "LocalHistory.tsx"), "utf8");
 assert.equal(source, readFileSync(join(web, "src", "components", "chat", "LocalHistory.tsx"), "utf8"),
   "测试组件与根目录不一致，请先重新构建");
 const fingerprint = createHash("sha256");
-for (const path of [fixture, join(web, "src", "components", "ChatMarkdown.tsx"),
+for (const path of [fixture, join(root,"frontend","timeline.patch"), join(web, "src", "components", "ChatMarkdown.tsx"),
   ...["LocalHistory.tsx", "MessagesTimeline.tsx", "ThreadTimeline.tsx", "TimelineAssistantRows.tsx"]
   .map(f => join(web, "src", "components", "chat", f)), join(root, "frontend", "upstream.json")]) {
   fingerprint.update(readFileSync(path));

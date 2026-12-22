@@ -1,7 +1,13 @@
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
 import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
-import { msg, useGT, useMessages } from "gt-react";
+import { type M, msg, useGT } from "gt-react";
 import { createContext, useEffect, useState } from "react";
+import { contextMenuSourceOf } from "../../contextMenuSource";
+import { useStableCallback } from "../../hooks/useStableCallback";
+import { readLocalApi } from "../../localApi";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { localEnvironmentIdAtom, readHostEnvironmentId } from "../../state/primaryEnvironment";
+import { toastManager } from "../ui/toast";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type Phase = "input" | "reply" | "notice" | "question" | "progress" | "final";
@@ -22,11 +28,18 @@ type Turn = {
 };
 type Segment = { after: string; before: string | null; turns: Turn[] };
 type Snapshot = { thread: string; environment: string; segments: Segment[]; blockers: string[] };
+type Controls = {
+  progress: boolean;
+  progressCount: number;
+  toggle: () => void;
+  hide: () => void;
+};
 type Note = {
   phase: Phase;
   attachments: number;
   startOfGap: boolean;
   interrupted: boolean;
+  controls?: Controls;
 };
 type HistoryRow = Extract<MessagesTimelineRow, { kind: "message" }> & { localRecord: Note };
 
@@ -75,6 +88,7 @@ export function joinLocalRows(
   rows: MessagesTimelineRow[],
   segments: Segment[],
   progress: boolean,
+  controls?: Controls,
 ): { rows: MessagesTimelineRow[]; missing: boolean; count: number } {
   if (!segments.length) return { rows, missing: false, count: 0 };
   const original = rows.filter((row) => !isLocalRecord(row));
@@ -102,7 +116,9 @@ export function joinLocalRows(
         return true;
       });
       for (const index of visible.keys()) {
-        group.push(recordRow(turn, visible, index, group.length === 0));
+        const row = recordRow(turn, visible, index, group.length === 0);
+        if (row.localRecord.startOfGap && controls) row.localRecord.controls = controls;
+        group.push(row);
         count++;
       }
     }
@@ -118,11 +134,14 @@ export function joinLocalRows(
 }
 
 const errorText: Record<string, string> = {
-  active: msg("有一端正在生成，结束后刷新"),
-  partial: msg("末条记录尚未写完，稍后刷新"),
-  busy: msg("本地记录正忙，稍后刷新"),
-  offline: msg("启动本地 Start.cmd 后刷新"),
-  "source-changed": msg("读取期间记录有变化，请刷新"),
+  active: msg("有一端正在生成，结束后再同步"),
+  partial: msg("末条记录尚未写完，稍后再同步"),
+  busy: msg("本地记录正忙，稍后再同步"),
+  offline: msg("未连接到同步工具，请点桌面或开始菜单的 T3 快捷方式后重试"),
+  "source-changed": msg("读取期间记录有变化，请再同步一次"),
+  "no-thread": msg("未找到这条本机对话"),
+  "no-binding": msg("这条对话没有绑定本机 Codex 会话"),
+  environment: msg("只能同步这台电脑上的对话"),
   "no-session": msg("没有找到绑定的 Codex 会话"),
   archived: msg("原生会话已归档"),
   "unsupported-mode": msg("这份历史格式尚未支持"),
@@ -144,9 +163,9 @@ const errorText: Record<string, string> = {
   database: msg("本地数据库不可用或格式已变化"),
 };
 
-type State = { key: string; data?: Snapshot; error?: string; busy?: boolean };
+type Result = { data: Snapshot; error?: never } | { data?: never; error: string };
 
-async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Partial<State>> {
+async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Result> {
   const conf = await fetch("/local-history.json", {
     signal,
     cache: "no-store",
@@ -154,7 +173,7 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Pa
   });
   if (!conf.ok) return { error: "offline" };
   const cfg = await conf.json();
-  if (cfg.environment !== ref.environmentId) return {};
+  if (cfg.environment !== ref.environmentId) return { error: "environment" };
   if (
     cfg.protocol !== 1 ||
     !Number.isInteger(cfg.port) ||
@@ -176,7 +195,6 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Pa
   });
   const body = await res.json();
   if (!res.ok) {
-    if (["no-binding", "no-thread", "environment"].includes(body.error)) return {};
     return { error: body.error ?? "database" };
   }
   if (
@@ -190,9 +208,120 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Pa
   return { data: body as Snapshot };
 }
 
-const none: Segment[] = [];
-const action =
-  "shrink-0 rounded px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60";
+// 只在本机桌面端的正式会话提供入口。读取前还会再次核对服务端环境编号。
+export function canSyncLocalHistory(ref: ScopedThreadRef) {
+  return (
+    typeof window !== "undefined" &&
+    window.location.protocol === "t3code:" &&
+    window.location.host === "app" &&
+    (readHostEnvironmentId() ?? appAtomRegistry.get(localEnvironmentIdAtom)) === ref.environmentId
+  );
+}
+
+const keyOf = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
+const memoryOnly = new Set<string>();
+const syncing = new Set<string>();
+
+// 只记住这条对话是否启用了补充。没有可用的持久存储时仍可在当前窗口使用。
+async function preferenceKey(key: string) {
+  try {
+    const hash = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    return (
+      "local-history.v1." +
+      Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, "0")).join("")
+    );
+  } catch {
+    return null;
+  }
+}
+
+function enabled(key: string, pref: string | null) {
+  try {
+    return memoryOnly.has(key) || (pref !== null && localStorage.getItem(pref) === "1");
+  } catch {
+    return memoryOnly.has(key);
+  }
+}
+
+function remember(key: string, pref: string | null, on: boolean) {
+  memoryOnly.delete(key);
+  if (pref !== null) {
+    try {
+      if (on) localStorage.setItem(pref, "1");
+      else localStorage.removeItem(pref);
+      return;
+    } catch {
+      /* 本机禁止存储时只保留窗口内的开关。 */
+    }
+  }
+  if (on) memoryOnly.add(key);
+}
+
+async function requestHistory(ref: ScopedThreadRef, signal: AbortSignal): Promise<Result> {
+  const timeout = AbortSignal.timeout(15000);
+  const combined = AbortSignal.any([signal, timeout]);
+  // T3 和后台入口可能刚刚同时启动。仅连接失败时短暂重试，不重试已核查的会话错误。
+  for (const delay of [0, 250, 750]) {
+    if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
+    if (combined.aborted) break;
+    try {
+      const result = await loadRecord(ref, combined);
+      if (result.error !== "offline") return result;
+    } catch {
+      /* 连接暂时不可用。 */
+    }
+  }
+  return { error: "offline" };
+}
+
+type View = {
+  key: string;
+  cancel: () => void;
+  apply: (data: Snapshot | undefined) => boolean;
+};
+const views = new Set<View>();
+
+// 菜单可能属于另一条未打开的对话。只通知完全匹配的列表，未打开时不缓存正文。
+export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
+  if (!canSyncLocalHistory(ref)) return;
+  const key = keyOf(ref);
+  if (syncing.has(key)) return;
+  syncing.add(key);
+  try {
+    for (const view of views) if (view.key === key) view.cancel();
+    const [result, pref] = await Promise.all([
+      requestHistory(ref, new AbortController().signal),
+      preferenceKey(key),
+    ]);
+    let visible = false;
+    let missing = false;
+    if (result.data) remember(key, pref, true);
+    for (const view of views) {
+      if (view.key !== key) continue;
+      visible = true;
+      missing = view.apply(result.data) || missing;
+    }
+    if (!result.data) {
+      toastManager.add({
+        type: "warning",
+        title: m(errorText[result.error] ?? msg("同步失败，已保留原对话")),
+        timeout: 4500,
+      });
+      return;
+    }
+    const count = result.data.segments.reduce((n, s) => n + s.turns.length, 0);
+    const title = !count
+      ? m(msg("未发现需要补充的整轮对话"))
+      : !visible
+        ? m(msg`已核对 ${{ count }} 轮补充记录，打开该对话查看`)
+        : missing
+          ? m(msg("请向上滚动，加载早期消息后会显示补充记录"))
+          : m(msg`已同步 ${{ count }} 轮本机对话`);
+    toastManager.add({ type: "success", title, timeout: 3000 });
+  } finally {
+    syncing.delete(key);
+  }
+}
 
 export function useLocalHistory(
   source: ScopedThreadRef | null | undefined,
@@ -200,125 +329,92 @@ export function useLocalHistory(
   busy: boolean,
   runId: string | null,
 ) {
-  const desktop =
-    typeof window !== "undefined" &&
-    window.location.protocol === "t3code:" &&
-    window.location.host === "app";
-  const environment = desktop ? source?.environmentId : null;
-  const thread = desktop ? source?.threadId : null;
-  const gt = useGT();
-  const m = useMessages();
-  const [state, setState] = useState<State>({ key: "" });
-  const [revision, refresh] = useState(0);
-  const key = environment && thread ? JSON.stringify([environment, thread, runId]) : "";
-  const requestId = key && !busy ? JSON.stringify([key, revision]) : "";
+  const local = source && canSyncLocalHistory(source) ? source : null;
+  const environment = local?.environmentId;
+  const thread = local?.threadId;
+  const key = local ? keyOf(local) : "";
+  const version = key && !busy ? JSON.stringify([key, runId]) : "";
+  const [snapshot, setSnapshot] = useState<{ version: string; data: Snapshot } | null>(null);
   const [progress, setProgress] = useState(false);
-  const [hidden, setHidden] = useState(false);
-  const [help, setHelp] = useState(false);
-  // 切换对话或重新开始生成时，旧快照不能在恢复空闲后的第一帧重新出现。
-  if (state.key && (state.key !== key || busy)) setState({ key: "" });
+  if (snapshot && snapshot.version !== version) {
+    setSnapshot(null);
+    setProgress(false);
+  }
+  const apply = useStableCallback((data: Snapshot | undefined) => {
+    if (!version || !data || data.thread !== thread || data.environment !== environment) {
+      setSnapshot(null);
+      return false;
+    }
+    setSnapshot({ version, data });
+    return joinLocalRows(rows, data.segments, false).missing;
+  });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The external reader is outside T3's own socket; cancel requests on navigation and reload only on explicit activity.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The desktop reader is external to T3's socket. Only an opted-in thread may refresh on focus.
   useEffect(() => {
-    if (!requestId || !environment || !thread) return;
+    if (!version || !environment || !thread) return;
+    const ref = { environmentId: environment, threadId: thread };
     let controller: AbortController | undefined;
-    const reload = () => {
-      controller?.abort();
+    const cancel = () => controller?.abort();
+    const view: View = { key, apply, cancel };
+    views.add(view);
+    const pref = preferenceKey(key);
+    const reload = async () => {
+      if (syncing.has(key)) return;
+      cancel();
       const next = new AbortController();
       controller = next;
-      const timer = window.setTimeout(() => next.abort("timeout"), 15000);
-      setState((old) => (old.key === key ? { ...old, busy: true } : { key, busy: true }));
-      void loadRecord({ environmentId: environment, threadId: thread }, next.signal)
-        .then((data) => {
-          if (!next.signal.aborted) setState({ key, ...data });
-        })
-        .catch(() => {
-          if (!next.signal.aborted || next.signal.reason === "timeout")
-            setState({ key, error: "offline" });
-        })
-        .finally(() => window.clearTimeout(timer));
+      const name = await pref;
+      if (next.signal.aborted || !enabled(key, name)) return;
+      const result = await requestHistory(ref, next.signal);
+      if (!next.signal.aborted) apply(result.data);
     };
-    reload();
+    const changed = async (event: StorageEvent) => {
+      if (event.key !== (await pref) || !views.has(view)) return;
+      memoryOnly.delete(key);
+      if (event.newValue === "1") void reload();
+      else {
+        cancel();
+        apply(undefined);
+      }
+    };
+    void reload();
     window.addEventListener("focus", reload);
+    window.addEventListener("storage", changed);
     return () => {
-      controller?.abort();
+      views.delete(view);
+      cancel();
       window.removeEventListener("focus", reload);
+      window.removeEventListener("storage", changed);
     };
-  }, [key, environment, thread, requestId]);
+  }, [key, version, environment, thread, apply]);
 
-  const current = key && key === state.key && !busy ? state : null;
-  const segments = current?.data?.segments ?? none;
-  const joined = joinLocalRows(rows, hidden ? none : segments, progress);
-  if (!current || (!current.data && !current.error)) return { rows, bar: null };
-
-  const turns = segments.flatMap((group) => group.turns);
-  const progressCount = turns.reduce(
-    (n, t) => n + t.messages.filter((m) => m.phase === "progress").length,
-    0,
-  );
-  const text = current.error
-    ? m(errorText[current.error] ?? msg("读取失败，已保留原对话"))
-    : !segments.length
-      ? gt`未发现需要补充的整轮对话`
-      : hidden
-        ? gt`补充记录已隐藏`
-        : joined.missing
-          ? gt`共同消息尚未加载，请向上查看早期记录`
-          : gt`本机补充 ${{ count: turns.length }} 轮 · 只读`;
-  const bar = (
-    <div data-local-history-bar="" className="shrink-0 border-b border-border/60 bg-background">
-      <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-x-1 px-3 py-1 text-xs text-muted-foreground">
-        <span role="status" className="me-auto py-1">
-          {text}
-        </span>
-        <button
-          type="button"
-          className={action}
-          aria-expanded={help}
-          onClick={() => setHelp(!help)}
-        >
-          {help ? gt`收起说明` : gt`切换说明`}
-        </button>
-        {segments.length > 0 && !hidden && progressCount > 0 ? (
-          <button
-            type="button"
-            className={action}
-            aria-pressed={progress}
-            onClick={() => setProgress(!progress)}
-          >
-            {progress ? gt`收起进度` : gt`显示 ${{ progressCount }} 条进度`}
-          </button>
-        ) : null}
-        {segments.length > 0 ? (
-          <button type="button" className={action} onClick={() => setHidden(!hidden)}>
-            {hidden ? gt`显示记录` : gt`隐藏记录`}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={action}
-          disabled={current.busy}
-          onClick={() => refresh((n) => n + 1)}
-        >
-          {current.busy ? gt`正在读取…` : gt`刷新`}
-        </button>
-      </div>
-      {help ? (
-        <div className="mx-auto max-w-4xl space-y-1 px-3 pb-3 text-xs leading-relaxed text-muted-foreground">
-          <p>{gt`去 Codex 前，等任务结束。在 T3 按 Ctrl+K，选择「重启智能体会话」，再到 Codex 打开同一对话`}</p>
-          <p>{gt`回 T3 前，先让 Codex 结束生成并释放会话，再点「刷新」。如果仍提示占用，确认没有其他任务后退出 Codex 桌面端`}</p>
-          <p>{gt`这里只补充本机可核对的整轮消息。回退原对话可能同时移除 Codex 里的后续轮次`}</p>
-        </div>
-      ) : null}
-    </div>
-  );
-  return { rows: joined.rows, bar };
+  if (!snapshot || snapshot.version !== version) return rows;
+  const segments = snapshot.data.segments;
+  const progressCount = segments
+    .flatMap((s) => s.turns)
+    .reduce((n, turn) => n + turn.messages.filter((entry) => entry.phase === "progress").length, 0);
+  return joinLocalRows(rows, segments, progress, {
+    progress,
+    progressCount,
+    toggle: () => setProgress((value) => !value),
+    hide: () => {
+      for (const view of views) {
+        if (view.key === key) {
+          view.cancel();
+          view.apply(undefined);
+        }
+      }
+      setProgress(false);
+      void preferenceKey(key).then((pref) => remember(key, pref, false));
+    },
+  }).rows;
 }
 
 // 每段补充只标明一次来源。正文、气泡、复制按钮和时间都由 T3 生成。
 export function LocalRecordNote({ note }: { note: Note }) {
   const gt = useGT();
-  const { phase, attachments, startOfGap, interrupted } = note;
+  const { phase, attachments, startOfGap, interrupted, controls } = note;
+  const label = interrupted ? gt`Codex 本地 · 已中断` : gt`Codex 本地`;
   return (
     <>
       {startOfGap || interrupted ? (
@@ -327,7 +423,52 @@ export function LocalRecordNote({ note }: { note: Note }) {
           data-thread-find-ignore=""
         >
           <span className="h-px grow bg-border/70" />
-          <span>{interrupted ? gt`Codex 本地 · 已中断` : gt`Codex 本地`}</span>
+          {controls ? (
+            <button
+              type="button"
+              data-local-history-options=""
+              aria-haspopup="menu"
+              className="rounded px-1 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+              aria-label={gt`${{ label }}，补充记录选项`}
+              onClick={async (event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                const action = await readLocalApi()?.contextMenu.show(
+                  [
+                    ...(controls.progressCount
+                      ? [
+                          {
+                            id: "progress",
+                            label: controls.progress
+                              ? gt`收起进度`
+                              : gt`显示 ${{ count: controls.progressCount }} 条进度`,
+                          },
+                        ]
+                      : []),
+                    { id: "hide", label: gt`隐藏记录并停止自动同步` },
+                    { id: "help", label: gt`切换说明` },
+                  ],
+                  { x: rect.left, y: rect.bottom + 4 },
+                  contextMenuSourceOf(event),
+                );
+                if (action === "progress") controls.toggle();
+                if (action === "hide") controls.hide();
+                if (action === "help")
+                  toastManager.add({
+                    type: "info",
+                    title: gt`在 T3 和 Codex 之间切换`,
+                    description: gt`等生成结束。在 T3 按 Ctrl+K 选择「重启智能体会话」，再去 Codex。返回前让 Codex 释放会话，右键原对话选「同步会话」。回退原对话可能移除后续记录。`,
+                    timeout: 10000,
+                  });
+              }}
+            >
+              {label}
+              <span aria-hidden="true" className="ms-1">
+                ⌄
+              </span>
+            </button>
+          ) : (
+            <span>{label}</span>
+          )}
           <span className="h-px grow bg-border/70" />
         </div>
       ) : null}

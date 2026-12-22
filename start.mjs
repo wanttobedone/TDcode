@@ -5,10 +5,11 @@ import { safeCode } from "./src/errors.mjs";
 import { verifyBuild, pinned, desktopTag } from "./src/release.mjs";
 
 const folder = fileURLToPath(new URL("./dist", import.meta.url));
+const desktop = process.argv[2] === "--desktop";
 let bridge;
 try {
   verifyBuild(folder);
-  const installed = desktopTag();
+  const installed = desktop ? null : desktopTag();
   if (installed && installed !== pinned.tag) {
     console.warn("已安装 " + installed + "，本地前端基于 " + pinned.tag + "。请先切回内置前端并检查更新。");
   }
@@ -16,7 +17,11 @@ try {
   bridge = await openBridge(audit);
   const cleanup = publishConfig(folder, bridge.config);
   process.once("exit", cleanup);
+  let closing = false;
   const stop = () => {
+    if (closing) return;
+    closing = true;
+    if (desktop) process.stdin.destroy();
     cleanup();
     void bridge.close();
   };
@@ -24,10 +29,16 @@ try {
   process.once("SIGTERM", stop);
   process.once("SIGHUP", stop);
   if (process.platform === "win32") process.once("SIGBREAK", stop);
-  console.log("本机只读历史已启动。此窗口关闭后不再读取记录。");
-  console.log("首次使用，在 T3 桌面端按 Alt → 查看 → 使用自定义前端…（View → Use Custom Frontend…），选择");
-  console.log(folder);
-  console.log("仅在确认信任这份本地构建后启用。按 Ctrl+C 停止。");
+  if (desktop) {
+    process.stdin.once("end", stop);
+    process.stdin.once("error", stop);
+    process.stdin.resume();
+  } else {
+    console.log("本机只读历史已启动。此窗口关闭后不再读取记录。");
+    console.log("首次使用，在 T3 桌面端按 Alt → 查看 → 使用自定义前端…（View → Use Custom Frontend…），选择");
+    console.log(folder);
+    console.log("仅在确认信任这份本地构建后启用。右键原对话选择「同步会话」。按 Ctrl+C 停止。");
+  }
 } catch (error) {
   if (bridge) await bridge.close();
   const code = safeCode(error);

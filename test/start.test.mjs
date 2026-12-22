@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { manageShortcuts, windows } from "../scripts/shortcuts.mjs";
 import { root, buildDescription, verifyBuild } from "../src/release.mjs";
 import { fixture, thread, turn, environment } from "./fixture.mjs";
 
@@ -22,6 +24,99 @@ function prepare(t) {
     USERPROFILE: f.dir, HOME: f.dir, LOCALAPPDATA: f.dir, PATH: process.env.PATH, ComSpec: process.env.ComSpec };
   return { ...f, cwd, folder, index, opts: { env, cwd, windowsHide: true, encoding: "utf8", timeout: 12000 } };
 }
+
+function mockDesktop(f) {
+  const paths = { DesktopDirectory: join(f.dir, "桌面"), Programs: join(f.dir, "开始菜单") };
+  const app = join(f.dir, "Programs", "t3code", "T3 Code (Beta).exe");
+  const project = f.cwd;
+  const node = join(project, ".tools", "node_modules", "node-win-x64", "bin", "node.exe");
+  for (const folder of [...Object.values(paths), dirname(app), dirname(node), join(project, "scripts")])
+    mkdirSync(folder, {recursive:true});
+  copyFileSync(process.execPath, node);
+  copyFileSync(join(root,"scripts","DesktopLauncher.cs"), join(project,"scripts","DesktopLauncher.cs"));
+  const stub = join(f.dir, "stub.cs");
+  writeFileSync(stub, `
+    using System;
+    using System.IO;
+    using System.Threading;
+    class FakeDesktop {
+      [STAThread] static void Main() {
+        var dir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        var done = Path.Combine(dir, "end");
+        var limit = DateTime.UtcNow.AddSeconds(35);
+        File.AppendAllText(Path.Combine(dir, "opened"), "1");
+        while (!File.Exists(done) && DateTime.UtcNow < limit) Thread.Sleep(100);
+      }
+    }`);
+  const compiler = join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  execFileSync(compiler, ["/nologo", "/target:winexe", "/out:" + app, stub],
+    { windowsHide:true, stdio:"inherit" });
+  windows(`
+    $shell=New-Object -ComObject WScript.Shell
+    foreach ($dir in @($env:TD_TEST_DESKTOP,$env:TD_TEST_MENU)) {
+      $s=$shell.CreateShortcut((Join-Path $dir 'T3 Code (Beta).lnk'))
+      $s.TargetPath=$env:TD_TEST_APP
+      $s.WorkingDirectory=Split-Path -Parent $env:TD_TEST_APP
+      $s.Save()
+    }`, {TD_TEST_DESKTOP:paths.DesktopDirectory, TD_TEST_MENU:paths.Programs, TD_TEST_APP:app});
+  return { paths, project, app };
+}
+
+async function until(condition, label) {
+  const deadline = Date.now() + 9500;
+  while (!condition()) {
+    assert(Date.now() < deadline, label);
+    await delay(70);
+  }
+}
+
+test("Windows shortcuts preserve original bytes, launch one hidden reader and clean up on exit",
+  { skip: process.platform !== "win32", timeout: 60000 }, async t => {
+  const f = prepare(t);
+  const config = mockDesktop(f);
+  const status = () => manageShortcuts("status", config);
+  const first = status().map(link => link.hash);
+  const installation = manageShortcuts("install", config);
+  assert.equal(installation.changed, 2);
+  const installed = status();
+  assert(installed.every(link => link.backup && link.target === "launcher"));
+  assert.equal(manageShortcuts("install", config).changed, 0);
+  const entry = installation.target;
+  const runtime = join(f.folder, "local-history.json");
+  const opened = join(f.dir, "opened");
+  const opts = { cwd:f.cwd, env:f.opts.env, windowsHide:true, stdio:"ignore" };
+  assert.equal(spawnSync(entry, ["--attach"], {...opts,timeout:3000}).status, 4);
+  assert(!existsSync(runtime) && !existsSync(opened));
+  const launcher = spawn(entry, [], opts);
+  let pid;
+  try {
+    await until(() => existsSync(runtime) && existsSync(opened), "桌面端或后台接口未就绪");
+    const cfg = JSON.parse(readFileSync(runtime,"utf8"));
+    pid = cfg.pid;
+    assert.equal(cfg.environment, environment);
+    assert.equal(windows("(Get-Process -Id $env:TD_TEST_PID).MainWindowHandle.ToInt64()", {TD_TEST_PID:String(pid)}), "0");
+    const response = await fetch("http://127.0.0.1:" + cfg.port + "/history", {
+      method:"POST", headers:{origin:"t3code://app", "content-type":"application/json",
+        authorization:"Bearer " + cfg.token}, body:JSON.stringify({thread,environment}) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).segments[0].turns.length, 1);
+    assert.equal(spawnSync(entry, [], {...opts,timeout:3000}).status, 0);
+    assert.equal(JSON.parse(readFileSync(runtime,"utf8")).pid, pid);
+    assert.equal(readFileSync(opened,"utf8"), "1", "重新点击不应重复打开桌面窗口");
+  } finally {
+    writeFileSync(join(f.dir, "end"), "1");
+    await until(() => launcher.exitCode !== null, "桌面端结束后启动器未退出");
+  }
+  assert.equal(launcher.exitCode, 0);
+  assert(!existsSync(runtime));
+  assert.throws(() => process.kill(pid, 0), {code:"ESRCH"});
+  assert.equal(manageShortcuts("restore", config).changed, 2);
+  assert.deepEqual(status().map(link => link.hash), first);
+  const original = join(installation.backup,"Programs.lnk");
+  writeFileSync(original, Buffer.concat([readFileSync(original), Buffer.of(0)]));
+  assert.throws(() => manageShortcuts("install", config), /备份/);
+  assert.deepEqual(status().map(link => link.hash), first);
+});
 
 test("launch, authenticated preview and Ctrl+C cleanup run in a sandbox with a Unicode path", t => {
   const f = prepare(t);

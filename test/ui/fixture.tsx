@@ -4,10 +4,14 @@ import "./src/index.css";
 import "@fontsource-variable/inter";
 import { createRoot } from "react-dom/client";
 import { createRef, useState } from "react";
-import { setLocale, GTProvider } from "gt-react";
+import { setLocale, GTProvider, mSource } from "gt-react";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { MessagesTimeline } from "./src/components/chat/MessagesTimeline";
-import { joinLocalRows } from "./src/components/chat/LocalHistory";
+import { joinLocalRows, canSyncLocalHistory, syncLocalHistory } from "./src/components/chat/LocalHistory";
+import { buildSidebarThreadMenuItems, buildThreadActionMenuItems } from "./src/components/threadActionMenu.logic";
+import { appAtomRegistry } from "./src/rpc/atomRegistry";
+import { hostEnvironmentIdAtom } from "./src/state/primaryEnvironment";
+import { toastManager } from "./src/components/ui/toast";
 import { resolveCloudPublicConfig } from "./src/cloud/publicConfig";
 
 const at = "2026-01-02T02:01:00.000Z";
@@ -50,7 +54,21 @@ const app = document.querySelector("#root");
 const text = () => app.textContent;
 const entries = () => Array.from(document.querySelectorAll("[data-local-role]"));
 const bar = () => document.querySelector("[data-local-history-bar]");
-const action = label => [...app.querySelectorAll("button")].find(b => b.textContent === label);
+const ref = {environmentId, threadId};
+const sync = (target = ref) => syncLocalHistory(target, mSource);
+const toasts = [];
+toastManager[" subscribe"](event => toasts.push(JSON.stringify(event)));
+async function option(id, label) {
+  let options;
+  window.desktopBridge = { getClientPlatform: () => "win32",
+    showContextMenu: async items => { options = items; return id; } };
+  try {
+    app.querySelector("[data-local-history-options]").click();
+    await ready(() => options, "补充记录菜单");
+    expect(options.some(item => item.id === id && item.label === label), label);
+    await nextFrame();
+  } finally { delete window.desktopBridge; }
+}
 function expect(ok, why) { if (!ok) throw new Error(why); }
 async function ready(predicate, name) {
   const deadline = performance.now() + 9000;
@@ -78,6 +96,8 @@ function harmless(el) {
 }
 async function mount() {
   await setLocale("en");
+  appAtomRegistry.set(hostEnvironmentIdAtom, environmentId);
+  for (const key of Object.keys(localStorage)) if (key.startsWith("local-history.v1.")) localStorage.removeItem(key);
   const router = createRouter({ routeTree: createRootRoute({ component: Fixture }),
     history: createMemoryHistory({ initialEntries: ["/"] }), disableGlobalCatchBoundary: true });
   await router.load();
@@ -87,7 +107,7 @@ async function capture() {
   document.title = "capture";
   await ready(() => document.title === "captured", "独立渲染测试帧");
 }
-const finished = () => bar()?.textContent?.includes("本机补充 2 轮") && entries().length === 6;
+const finished = () => !bar() && entries().length === 6;
 const initial = async () => {
   await ready(finished, "补全原消息列表");
   await nextFrame();
@@ -112,19 +132,42 @@ async function verify() {
   expect(joinLocalRows(history.slice(0, 2), groups, false).missing, "缺失下边界");
   expect(joinLocalRows(history.toReversed(), groups, false).missing, "边界顺序颠倒");
   await mount();
+  await ready(() => text().includes("第 4 轮完成"), "原生对话加载");
+  await nextFrame();
+  expect(!bar() && !entries().length && !text().includes("Start.cmd"), "未启用时没有横条或补充消息");
+  expect(canSyncLocalHistory(ref) && !canSyncLocalHistory({...ref, environmentId:"other"}), "只允许本机环境");
+  for (const menu of [buildSidebarThreadMenuItems, buildThreadActionMenuItems]) {
+    const params = {supports:{ titleRegeneration:true }, canOperate:true, canSyncHistory:true, isRunning:false, snoozePresets:[]};
+    const items = menu(params);
+    const index = items.findIndex(item => item.id === "regenerate-title");
+    expect(index >= 0 && items[index+1]?.id === "sync-session" && items[index+1].label === "同步会话", "菜单位置");
+    expect(menu({...params,isRunning:true}).find(item => item.id === "sync-session")?.disabled, "运行中禁用");
+    expect(!menu({...params,canSyncHistory:false}).some(item=>item.id === "sync-session"), "其他环境无同步菜单");
+  }
+  const real = window.fetch;
+  let attempts = 0;
+  window.fetch = async (...args) => args[0] === "/local-history.json" && ++attempts <= 4
+    ? new Response(null, {status:404}) : real(...args);
+  await sync();
+  expect(attempts === 3 && toasts.at(-1).includes("未连接到同步工具") &&
+    text().includes("第 4 轮完成") && !bar() && !entries().length, "临时离线不占用对话空间");
+  await sync();
+  window.fetch = real;
+  expect(attempts === 5, "后台刚启动时会重试");
   await initial();
   await capture();
-  action("切换说明").click();
-  await ready(() => text().includes("重启智能体会话") && text().includes("回退原对话"), "切换说明");
-  action("收起说明").click();
-  await ready(() => !text().includes("重启智能体会话"), "收起切换说明");
-  action("显示 1 条进度").click();
+  await option("help","切换说明");
+  expect(toasts.at(-1).includes("重启智能体会话") && toasts.at(-1).includes("回退原对话"), "切换说明");
+  await option("progress","显示 1 条进度");
   await ready(() => entries().length === 7 && text().includes("正在对照两次实验"), "展开进度");
-  action("收起进度").click();
+  await option("progress","收起进度");
   await ready(finished, "折叠进度");
-  action("隐藏记录").click();
+  await option("hide","隐藏记录并停止自动同步");
   await ready(() => !entries().length && text().includes("第 4 轮完成"), "隐藏");
-  action("显示记录").click();
+  window.dispatchEvent(new Event("focus"));
+  await nextFrame();
+  expect(!entries().length && !bar(), "隐藏后不会自动恢复");
+  await sync();
   await initial();
   // Chromium 不保证把自定义协议放进 Resource Timing，计数已完成的真实 HTTP 调用。
   const original = window.fetch;
@@ -134,16 +177,28 @@ async function verify() {
     if (String(args[0]).endsWith("/history") && res.ok) completed++;
     return res;
   };
-  action("刷新").click();
-  await ready(() => completed > 0 && action("刷新") && finished(), "手动刷新");
+  await Promise.all([sync(), sync()]);
+  await ready(() => completed === 1 && finished(), "重复点击只读取一次");
   window.dispatchEvent(new Event("focus"));
-  await ready(() => completed > 1 && action("刷新") && finished(), "返回窗口时刷新");
+  await ready(() => completed === 2 && finished(), "返回窗口时刷新");
   window.fetch = original;
   await initial();
   update("switch");
   await ready(() => !bar() && !entries().length && text().includes("另一份独立实验"), "切换对话");
+  document.title = "pause-other";
+  await ready(() => document.title === "paused-other", "第二个窗口停用自动同步");
+  update("normal");
+  await ready(() => text().includes("第 4 轮完成"), "重新打开已停用的对话");
+  await nextFrame();
+  expect(!entries().length && !bar(), "其他窗口停用后不再读取");
+  update("switch");
+  await ready(() => text().includes("另一份独立实验"), "打开另一对话");
+  await sync();
+  expect(!entries().length && toasts.at(-1).includes("打开该对话查看"), "右键非当前对话时不会混入当前列表");
   update("page");
-  await ready(() => bar()?.textContent.includes("向上查看") && entries().length === 0, "分页缺口");
+  await ready(() => text().includes("第 4 轮完成") && !text().includes("第 1 轮完成"), "分页");
+  await sync();
+  expect(toasts.at(-1).includes("向上滚动") && entries().length === 0 && !bar(), "分页缺口");
   update("normal");
   await initial();
   update("busy");
@@ -265,7 +320,10 @@ async function verifyFormats() {
   const { ask, weekly, assets, archive } = await (await fetch("/formats.json")).json();
   formats = [...history.slice(0, 2), row("user-5", "user", ask), row(providerId + 5, "assistant", weekly)];
   await mount();
-  await ready(() => bar()?.textContent.includes("本机补充 3 轮"), "补全格式样例");
+  await ready(() => text().includes("第 1 轮完成"), "原生格式页");
+  await nextFrame();
+  await sync();
+  await ready(() => !bar() && entries().length > 0, "补全格式样例");
   const question = el => { const words = body(el, "请用一页汇总", "异常读数"); return [bubble(words), ...look(words)]; };
   const reply = el => look(body(el, "样本对照周报", "下周继续核对第二组"));
   const runnable = el => Boolean(el.querySelector('[aria-label="Run in terminal"]'));

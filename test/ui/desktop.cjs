@@ -39,6 +39,11 @@ async function run() {
   const target = { id: "primary", label: "Fixture", httpBaseUrl: "http://" + base, wsBaseUrl: "ws://" + base };
   ipcMain.on("fixture-settings", e => { e.returnValue = { target, environment }; });
   ipcMain.handle("fixture-bearer", () => token);
+  const menus = [];
+  ipcMain.handle("fixture-context-menu", (_event, items) => {
+    menus.push(items);
+    return items.find(item => item.id === "sync-session" && !item.disabled)?.id ?? null;
+  });
   let calls = 0;
   const attempts = new Set();
   session.defaultSession.setPermissionRequestHandler((_w, _p, callback) => callback(false));
@@ -84,6 +89,23 @@ async function run() {
         win.webContents.reloadIgnoringCache();
         await loaded;
       }
+      if (!i) {
+        const ready = await win.webContents.executeJavaScript(`(async thread => {
+          const find = () => Array.from(document.querySelectorAll("[data-sidebar-row]"))
+            .find(row => row.getAttribute("data-sidebar-row").endsWith(thread));
+          const until = performance.now() + 17000;
+          while ((!find() || !document.querySelector("[data-thread-title-chevron]") ||
+              !document.querySelector("[data-user-message-bubble]")) && performance.now() < until)
+            await new Promise(resolve => setTimeout(resolve, 50));
+          const row = find();
+          if (!row) return false;
+          if (document.querySelector("[data-local-role],[data-local-history-bar]"))
+            throw new Error("首次同步之前出现了补充记录或横条");
+          row.dispatchEvent(new MouseEvent("contextmenu", {bubbles:true,cancelable:true,button:2}));
+          return true;
+        })(${JSON.stringify(thread)})`);
+        assert(ready, "未找到目标会话的侧栏行");
+      }
       const status = await win.webContents.executeJavaScript(`(async tags => {
         const root = document.body;
         const state = () => {
@@ -103,7 +125,7 @@ async function run() {
           return { anchors: tags.map(t => raw.indexOf(t)), roles: hosts.map(h => h.dataset.localRole),
             native,
             overlay: hosts.map(h => tags.findIndex(t => h.textContent.includes(t))),
-            bar: document.querySelector("[data-local-history-bar]")?.textContent ?? "",
+            bar: !!document.querySelector("[data-local-history-bar]") || raw.includes("Start.cmd"),
             visible: hosts.every(h => h.getBoundingClientRect().width > 0) };
         };
         const matches = () => {
@@ -125,9 +147,24 @@ async function run() {
       }
       assert.deepEqual(status.roles, ["user", "assistant"]);
       assert.deepEqual(status.overlay, [2, 3]);
-      assert(status.visible && status.bar.includes("本机补充 1 轮"));
+      assert(status.visible && !status.bar);
       assert(status.anchors.every((v, j) => !j || v > status.anchors[j-1]));
       assert(calls > previousCalls, "本次加载未重新读取历史");
+      if (!i) {
+        const before = calls;
+        await win.webContents.executeJavaScript(`document.querySelector("[data-thread-title-chevron]").closest("button").click()`);
+        const deadline = Date.now() + 5000;
+        while (calls === before && Date.now() < deadline) await new Promise(r=>setTimeout(r,40));
+        assert(calls > before, "标题菜单没有调用同步工具");
+        assert.equal(menus.length, 2);
+        for (const items of menus) {
+          const pos = items.findIndex(item => item.id === "regenerate-title");
+          assert(pos >= 0 && items[pos+1]?.id === "sync-session" && !items[pos+1]?.disabled,
+            "菜单位置或可用状态错误 " + items.map(x => x.id).join(","));
+          assert.equal(items[pos+1].label, "同步会话");
+        }
+        console.log("✓ 侧栏右键、标题菜单均在重新生成标题下方调用同步，未显示顶部横条");
+      }
       // 在隔离窗口里截获剪贴板写入。两个复制按钮都应给出原文，标题和来源提示不应混入。
       const copied = await win.webContents.executeJavaScript(`(async () => {
         const result = [];
