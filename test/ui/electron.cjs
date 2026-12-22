@@ -57,6 +57,7 @@ async function run() {
       cleanup = publishConfig(runtime, bridge.config);
       const win = new BrowserWindow({ width: 890, height: 1170, show: false, useContentSize: true,
         webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false } });
+      const policy = round === 2 ? await require("./production-headers.cjs")(win, bridge.config.port) : null;
       try {
         const finished = new Promise((ok, fail) => {
           const timeout = setTimeout(() => fail(new Error("没有收到渲染结果")), 35000);
@@ -81,9 +82,11 @@ async function run() {
         });
         await win.loadURL("t3code://app/");
         await finished;
+        policy?.verify();
         assert.deepEqual(hash(), original);
-        report("第 " + round + " 次启动通过，数据库和日志逐字节不变");
+        report((policy ? "正式主窗口请求头" : "保留 Origin") + " 测试通过，数据库和日志逐字节不变");
       } finally {
+        policy?.detach();
         win.destroy();
         cleanup();
         await bridge.close();

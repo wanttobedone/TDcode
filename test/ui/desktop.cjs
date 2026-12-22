@@ -63,6 +63,7 @@ async function run() {
     webPreferences: { preload: join(__dirname, "desktop-preload.cjs"), contextIsolation: true, sandbox: true,
       nodeIntegration: false, backgroundThrottling: false } });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const policy = await require("./production-headers.cjs")(win, bridge.config.port);
   let errors = 0;
   win.webContents.on("console-message", e => {
     if (e.level === "error" && errors++ < 6) console.log("测试客户端 " + scrub(e.message));
@@ -103,9 +104,11 @@ async function run() {
       assert(status.anchors.every((v, j) => !j || v > status.anchors[j-1]));
     }
     assert(calls >= 2);
+    policy.verify();
     console.log("✓ 正式前端两次加载服务端的同一测试对话，" + tags.length + " 条消息按顺序可见，2 条由本机补充");
     console.log("  外部网络已拦截，发起过外部访问的主机数 " + attempts.size);
   } finally {
+    policy.detach();
     win.destroy();
     await bridge.close();
   }

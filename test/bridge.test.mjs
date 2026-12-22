@@ -19,7 +19,7 @@ async function bridgeFixture(t, audit) {
   return { query, endpoint, headers, config: server.config };
 }
 
-test("desktop origin, token, route, method, environment and parameters are all required", async t => {
+test("explicit origins, token, route, method, environment and parameters are checked", async t => {
   const f = fixture(t, { extra: turn(2) });
   const audit = createAudit(f.homes);
   let count = 0;
@@ -73,6 +73,56 @@ test("desktop origin, token, route, method, environment and parameters are all r
   const blocked = await (await query()).json();
   assert(blocked.blockers.includes("active"));
   assert.deepEqual(blocked.segments, []);
+});
+
+test("packaged desktop can omit Origin only with stripped fetch metadata and valid authentication", async t => {
+  const f = fixture(t, { extra: turn(2) });
+  const audit = createAudit(f.homes);
+  let reads = 0;
+  const { endpoint, headers } = await bridgeFixture(t, { environment,
+    inspect: (...args) => { reads++; return audit.inspect(...args); } });
+  // 用 http.request 精确控制请求头。Node 的 fetch 会自行加上 Sec-Fetch-Mode。
+  const send = (method, fields) => new Promise((resolve, reject) => {
+    const body = method === "POST" ? JSON.stringify({ environment, thread }) : "";
+    const req = request(endpoint, { method, headers: { "content-length": Buffer.byteLength(body), ...fields } },
+      res => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", chunk => { raw += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, raw }));
+        res.on("error", reject);
+      });
+    req.on("error", reject);
+    req.end(body);
+  });
+  const pre = { "access-control-request-method": "POST",
+    "access-control-request-headers": "Content-Type, Authorization" };
+  const post = { "content-type": "application/json", authorization: headers.authorization };
+  const ok = await send("OPTIONS", pre);
+  assert.equal(ok.status, 204);
+  assert.equal(ok.headers["access-control-allow-origin"], "t3code://app");
+  assert.equal(ok.raw, "");
+  for (const overrides of [{ "access-control-request-method": "GET" },
+    { "access-control-request-headers": "content-type" }, { "access-control-request-headers": "authorization,x-other" },
+    { origin: "null" }, { origin: "https://example.org" }, { "sec-fetch-mode": "cors" }]) {
+    const r = await send("OPTIONS", { ...pre, ...overrides });
+    assert.equal(r.status, 403);
+    assert.equal(r.headers["access-control-allow-origin"], undefined);
+  }
+  for (const overrides of [{ authorization: "" }, { authorization: "Bearer invalid" },
+    { host: "example.org" }, { "sec-fetch-site": "cross-site" }, { "sec-fetch-dest": "empty" },
+    { origin: "" }, { origin: "null" }, { origin: "https://app.t3.codes" }]) {
+    const r = await send("POST", { ...post, ...overrides });
+    assert.equal(r.status, 403);
+    assert.deepEqual(JSON.parse(r.raw), { error: "denied" });
+  }
+  assert.equal(reads, 0);
+  const response = await send("POST", post);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers["access-control-allow-origin"], "t3code://app");
+  assert.equal(response.headers["access-control-allow-credentials"], undefined);
+  assert.equal(JSON.parse(response.raw).segments[0].turns[0].messages.at(-1).text, "第 2 轮完成");
+  assert.equal(reads, 1);
 });
 
 test("unexpected exceptions never include paths or conversation content in HTTP errors", async t => {

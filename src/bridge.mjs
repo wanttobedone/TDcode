@@ -17,6 +17,19 @@ function sameSecret(left, right) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// T3 正式主窗口的 RemoteRequestHeaders 会一起移除 Origin 和 Sec-Fetch-*。
+// 缺少来源不作为身份凭证。浏览器仍只对固定桌面来源开放，读取始终验证本次随机口令。
+function desktopRequest(req) {
+  const headers = req.headers;
+  if (headers.origin !== undefined) return headers.origin === desktopOrigin;
+  if (Object.keys(headers).some(name => name.startsWith("sec-fetch-"))) return false;
+  if (req.method !== "OPTIONS") return req.method === "POST";
+  const names = (headers["access-control-request-headers"] ?? "").toLowerCase()
+    .split(",").map(name => name.trim()).sort();
+  return headers["access-control-request-method"] === "POST" &&
+    names.join(",") === "authorization,content-type";
+}
+
 async function readParams(request) {
   check(request.headers["content-type"] === "application/json", "invalid-request");
   check(!request.headers["transfer-encoding"] && Number(request.headers["content-length"]) <= maxRequest,
@@ -53,7 +66,7 @@ export async function openBridge(audit) {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Vary", "Origin");
     if (req.headers.host !== "127.0.0.1:" + server.address()?.port ||
-        req.headers.origin !== desktopOrigin || req.url !== "/history") {
+        req.url !== "/history" || !desktopRequest(req)) {
       return send(res, 403, { error: "denied" });
     }
     res.setHeader("Access-Control-Allow-Origin", desktopOrigin);
