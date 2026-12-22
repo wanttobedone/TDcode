@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { desktopTag, digest, pinned, root, verifyBuild } from "../src/release.mjs";
 
 const app = join(root, "vendor", "t3code");
-const dist = join(root, "dist");
+const dist = process.argv.includes("--candidate") ? join(root, ".tools", "web-candidate") : join(root, "dist");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"], maxBuffer: 12 * 1024 * 1024 });
 const check = text => console.log("✓ " + text);

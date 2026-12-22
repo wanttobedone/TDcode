@@ -1,16 +1,164 @@
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index f9966196..d99ed9ed 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -244,6 +244,7 @@ import {
+   markdownImageCopy,
+ } from "./chat/ChatMarkdownMedia";
+ import { MarkdownExternalLinkContent } from "./chat/MarkdownExternalLink";
++import { LocalHistoryContext } from "./chat/LocalHistory";
+ import { MarkdownFileLink } from "./chat/MarkdownFileLink";
+ import { canUseMarkdownFileShellActions } from "./chat/MarkdownFileLink.logic";
+ import { handleMarkdownFragmentClick } from "./chat/markdownFragments";
+@@ -773,6 +774,7 @@ function useChatMarkdownState(
+   }: ChatMarkdownProps,
+   streamingBlocks: MarkdownStreamBlocks | null | undefined,
+ ) {
++  const localHistory = use(LocalHistoryContext);
+   const gt = useGT();
+   const messages = useMessages();
+   const resolvedTheme = useRenderedAppearance();
+@@ -933,6 +935,7 @@ function useChatMarkdownState(
+         : null;
+   // Only text naming a standalone tracker asks for its bindings, whose read probes the tracker.
+   const hasStandaloneIssueLink =
++    !localHistory &&
+     issuesEnabled &&
+     environmentId !== null &&
+     (resolvedStreamingBlocks !== null
+@@ -1370,6 +1373,7 @@ function useChatMarkdownState(
+   };
+ 
+   const componentState = {
++    localHistory,
+     agentDirectories,
+     canOperateHost,
+     canOperatePreview,
+@@ -1393,9 +1397,9 @@ function useChatMarkdownState(
+     previewMarkdownFences,
+     linkTargetPreference,
+     markdownFileLinkMetaByHref,
+-    onTaskListChange,
+-    onUseArtifactTemplate,
+-    onRunShellCommand,
++    onTaskListChange: localHistory ? undefined : onTaskListChange,
++    onUseArtifactTemplate: localHistory ? undefined : onUseArtifactTemplate,
++    onRunShellCommand: localHistory ? undefined : onRunShellCommand,
+     openChangeRequestLink,
+     startDeferredLinkOpen,
+     openIssueLink,
+@@ -1614,6 +1618,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+     const m = useMessages();
+     const gt = useGT();
+     const {
++      localHistory,
+       canOperateHost,
+       canOperatePreview,
+       cwd,
+@@ -1657,6 +1662,15 @@ const CHAT_MARKDOWN_COMPONENTS = {
+       // An autolink's text is its own URL, which is no label.
+       const label =
+         written && parseChatThreadLinkHref(written, environmentId) === null ? written : null;
++      // Rendering a thread chip can query saved environments. History may only use a known local target.
++      if (
++        localHistory &&
++        (!environmentId ||
++          (threadLink.environmentId !== null && threadLink.environmentId !== environmentId) ||
++          !readThreadShell({ environmentId, threadId: threadLink.threadId }))
++      ) {
++        return <span>{label ?? written}</span>;
++      }
+       return environmentId ? (
+         <MarkdownThreadLink
+           environmentId={environmentId}
+@@ -1699,7 +1713,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
+         resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd, homeDirectory))
+       : null;
+     if (!fileLinkMeta) {
+-      const faviconHost = resolveExternalWebLinkHost(href);
++      // Keep normal link text and click handling, without background favicons or network previews.
++      const webHost = resolveExternalWebLinkHost(href);
++      const faviconHost = localHistory ? null : webHost;
+       const hasText = hastHasText(node);
+       const pullRequestAutolink = String(
+         (props as Record<string, unknown>)["data-pull-request-autolink"] ?? "",
+@@ -1867,22 +1883,23 @@ const CHAT_MARKDOWN_COMPONENTS = {
+             void openExternalLink(href);
+           }}
+           onKeyDown={(event) => {
+-            if (href && faviconHost) openContextMenuFromKeyboard(event);
++            if (href && webHost) openContextMenuFromKeyboard(event);
+           }}
+           onContextMenu={(event) => {
+-            if (!href || !faviconHost) return;
++            if (!href || !webHost) return;
+             event.preventDefault();
+             event.stopPropagation();
+             const api = readLocalApi();
+             if (!api) return;
+             const source = contextMenuSourceOf(event);
+-            const threadLinkAction = !canOperateHost
+-              ? undefined
+-              : linkedThreadPullRequestFor(href) !== null
+-                ? "unlink-from-thread"
+-                : resolveThreadPullRequest(href) === null
+-                  ? undefined
+-                  : "link-to-thread";
++            const threadLinkAction =
++              localHistory || !canOperateHost
++                ? undefined
++                : linkedThreadPullRequestFor(href) !== null
++                  ? "unlink-from-thread"
++                  : resolveThreadPullRequest(href) === null
++                    ? undefined
++                    : "link-to-thread";
+             void showExternalLinkContextMenu({
+               href,
+               canOpenInPreview,
+@@ -1905,7 +1922,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+                   unavailableMessage: msg("Clipboard API is unavailable while copying link."),
+                   failureMessage: msg("Failed to copy link to the clipboard."),
+                 }),
+-              updateThreadLink: updateThreadPullRequestLink,
++              ...(!localHistory ? { updateThreadLink: updateThreadPullRequestLink } : {}),
+               reportFailure: (operation, cause) => {
+                 reportMarkdownActionFailure({ operation, target: href }, cause);
+                 if (
+@@ -2012,6 +2029,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+   code: MarkdownCode,
+   img: function MarkdownImage({ node, title, src, alt, ...props }) {
+     const {
++      localHistory,
+       expandMedia,
+       cwd,
+       environmentId,
+@@ -2044,6 +2062,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
+     const authoredTitle = typeof markdownTitle === "string" ? markdownTitle : title;
+     const altText = alt ?? "";
+     const copyMarkdown = markdownImageCopy(altText, srcString, authoredTitle);
++    if (localHistory)
++      return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} />;
+     const { className, style: _style, width, height, ...imageProps } = props;
+     const authoredSizeStyle = authoredImageSizeStyle(width, height);
+     const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index f496f184..95d13b60 100644
+index f496f184..5149187b 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
-@@ -38,6 +38,7 @@ import {
+@@ -38,6 +38,12 @@ import {
    ThreadId,
  } from "@t3tools/contracts";
  import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
-+import { isLocalRecord, LocalRecordRow, useLocalHistory } from "./LocalHistory";
++import {
++  isLocalRecord,
++  LocalHistoryContext,
++  LocalRecordNote,
++  useLocalHistory,
++} from "./LocalHistory";
  import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
  import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
  import { flushSync } from "react-dom";
-@@ -266,6 +267,7 @@ export interface MessagesTimelineHistoryControls {
+@@ -266,6 +272,7 @@ export interface MessagesTimelineHistoryControls {
  }
  
  interface MessagesTimelineProps {
@@ -18,7 +166,7 @@ index f496f184..95d13b60 100644
    pendingApprovals?: ReadonlyArray<PendingApproval>;
    heldApprovalRequestIds?: ReadonlySet<string> | undefined;
    respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
-@@ -415,6 +417,7 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
+@@ -415,6 +422,7 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
  }
  
  const ConversationTimeline = memo(function ConversationTimeline({
@@ -26,7 +174,7 @@ index f496f184..95d13b60 100644
    pendingApprovals = EMPTY_PENDING_APPROVALS,
    heldApprovalRequestIds,
    respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
-@@ -794,7 +797,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -794,7 +802,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
      toolCallVisibility,
      revealedMessageId,
    });
@@ -42,7 +190,15 @@ index f496f184..95d13b60 100644
    // A long turn can page its user message out; that thread opens at the end like any other.
    const anchorLastUserMessage =
      openAtLastUserMessage &&
-@@ -1904,6 +1914,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -838,6 +853,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+       (candidate) => candidate.kind === "message" && candidate.message.id === messageId,
+     );
+     return row?.kind === "message" &&
++      !isLocalRecord(row) &&
+       row.message.role === "assistant" &&
+       !row.message.streaming &&
+       row.message.text.trim()
+@@ -1904,6 +1920,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
    return (
      <TooltipProvider>
        {activityAnnouncer}
@@ -50,14 +206,42 @@ index f496f184..95d13b60 100644
        <MarkdownFindContext value={findActive}>
          <TimelineRowActivityCtx value={activityState}>
            <TooltipScrollDismissArea
-@@ -2146,6 +2157,7 @@ function getItemType(item: MessagesTimelineRow) {
+@@ -2146,6 +2163,7 @@ function getItemType(item: MessagesTimelineRow) {
  }
  
  const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
-+  if (isLocalRecord(row)) return <LocalRecordRow key={row.id} row={row} />;
++  const note = isLocalRecord(row) ? row.localRecord : undefined;
    const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
    const isWorkLogEvent =
      row.kind === "event" &&
+@@ -2160,7 +2178,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+     (row.kind === "work-toggle" || row.kind === "work-live" || row.kind === "thinking") &&
+     row.expanded === true;
+ 
+-  return (
++  const content = (
+     <div
+       className={cn(
+         isWorkLogRow || isWorkLogEvent
+@@ -2194,7 +2212,10 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+         row.kind === "message" || row.kind === "assistant-meta" ? row.message.id : undefined
+       }
+       data-message-role={row.kind === "message" ? row.message.role : undefined}
++      data-local-role={note && row.kind === "message" ? row.message.role : undefined}
++      data-local-phase={note?.phase}
+     >
++      {note ? <LocalRecordNote note={note} /> : null}
+       {isWorkLogRow ? (
+         <WorkLogBlock
+           continues={row.continuesWorkLog}
+@@ -2238,6 +2259,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+       {row.kind === "event" ? <V2EventTimelineRow row={row} /> : null}
+     </div>
+   );
++  return note ? <LocalHistoryContext value>{content}</LocalHistoryContext> : content;
+ });
+ 
+ function WorktreeSetupTimelineRow({
 diff --git a/apps/web/src/components/chat/ThreadTimeline.tsx b/apps/web/src/components/chat/ThreadTimeline.tsx
 index 1cdc8f6e..f3651dc7 100644
 --- a/apps/web/src/components/chat/ThreadTimeline.tsx
@@ -75,3 +259,52 @@ index 1cdc8f6e..f3651dc7 100644
 +    />
    );
  }
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 83285b43..0b147290 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -25,6 +25,7 @@ import { HtmlRenderFrame } from "./HtmlRenderFrame";
+ import { McpAppFrame } from "./McpAppFrame";
+ import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
+ import { MessageCopyButton } from "./MessageCopyButton";
++import { LocalHistoryContext } from "./LocalHistory";
+ import { AssistantCitationSource } from "./AssistantCitationSource";
+ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+@@ -37,6 +38,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ 
+ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+   const ctx = use(TimelineRowCtx);
++  const localHistory = use(LocalHistoryContext);
+   const gt = useGT();
+   // The timeline holds a streaming message's row while only its text grows.
+   const liveText = useAssistantMessageText(
+@@ -67,9 +69,9 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+         >
+           <AssistantCitationSource
+             messageId={row.message.id}
+-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
++            {...(!localHistory && ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+             itemKey={row.id}
+-            request={ctx.citationRequest}
++            request={localHistory ? null : ctx.citationRequest}
+             listRef={ctx.listRef}
+           >
+             <ChatMarkdown
+@@ -272,6 +274,7 @@ function AssistantMessageMeta({
+   alwaysVisible?: boolean;
+ }) {
+   const ctx = use(TimelineRowCtx);
++  const localHistory = use(LocalHistoryContext);
+   const m = useMessages();
+ 
+   return (
+@@ -298,7 +301,7 @@ function AssistantMessageMeta({
+       {!message.streaming && projectedItem ? (
+         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+       ) : null}
+-      {!copyStreaming && message.text?.trim() && (
++      {!localHistory && !copyStreaming && message.text?.trim() && (
+         <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
+       )}
+       {!message.streaming && (

@@ -1,4 +1,4 @@
-// Windows 本地可重建入口。官方源码在独立 checkout，自己的代码和两处接入补丁由根仓库维护。
+// Windows 本地可重建入口。官方源码在独立 checkout，自己的代码和接入补丁由根仓库维护。
 import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +13,11 @@ const source = join(root, "frontend", "LocalHistory.tsx");
 const patch = join(root, "frontend", "timeline.patch");
 const dest = join(web, "src", "components", "chat", "LocalHistory.tsx");
 const manifest = join(local, "frontend-source.sha256");
-const dist = join(root, "dist");
+const candidate = join(local, "web-candidate");
+const preview = process.argv.includes("--candidate");
+const activate = process.argv.includes("--activate");
+assert(!(activate && preview), "请先构建并验证候选版本，再单独执行 --activate");
+const dist = preview ? candidate : join(root, "dist");
 const pnpm = join(local, "node_modules", "@pnpm", "exe.win32-x64", "pnpm.exe");
 const node = join(local, "node_modules", "node-win-x64", "bin", "node.exe");
 const vp = join(app, "node_modules", "vite-plus", "bin", "vp");
@@ -82,11 +86,18 @@ function prepare() {
 
 function build() {
   mkdirSync(local, { recursive: true });
+  if (activate) {
+    assert.equal(realpathSync.native(candidate), join(realpathSync.native(root), ".tools", "web-candidate"));
+    verifyBuild(candidate);
+    publish(candidate);
+    return;
+  }
   toolchain();
   prepare();
   const staging = mkdtempSync(join(local, "web-"));
   try {
-    assemble(staging);
+    execute(node, [vp, "build", "--outDir", staging], web);
+    publish(staging);
   } finally {
     const target = realpathSync.native(staging);
     assert.equal(dirname(target), join(realpathSync.native(root), ".tools"));
@@ -96,19 +107,25 @@ function build() {
   }
 }
 
-function assemble(staging) {
-  execute(node, [vp, "build", "--outDir", staging], web);
+function publish(staging) {
   const index = join(staging, "index.html");
   assert(lstatSync(index).isFile(), "前端构建不完整");
   assert(!existsSync(join(staging, "local-history.json")), "构建中不允许携带运行时文件");
   mkdirSync(dist, { recursive: true });
-  assert(lstatSync(dist).isDirectory() && realpathSync.native(dist) === join(realpathSync.native(root), "dist"));
+  const folder = preview ? join(realpathSync.native(root), ".tools", "web-candidate") : join(realpathSync.native(root), "dist");
+  assert(lstatSync(dist).isDirectory() && realpathSync.native(dist) === folder);
+  const marker = join(dist, "local-build.txt");
   if (existsSync(join(dist, "index.html"))) {
-    assert(existsSync(join(dist, "local-build.txt")), "dist 中已有其他项目，未覆盖");
+    assert(existsSync(marker) && lstatSync(marker).isFile() &&
+      readFileSync(marker, "utf8").startsWith("local-thread-history/1\n"), "目标目录中已有其他项目，未覆盖");
   }
+  if (preview) assert(!existsSync(join(dist, "local-history.json")), "候选版本中已有运行时文件，未覆盖");
   // 桌面端监看 index.html。先同步带内容指纹的资源，最后一次替换入口，避免半成品重载。
-  cpSync(staging, dist, { recursive: true, filter: file => file !== index && !file.endsWith(".map") });
-  writeFileSync(join(dist, "local-build.txt"), buildDescription(index));
+  cpSync(staging, dist, { recursive: true, filter: file => {
+    assert(!lstatSync(file).isSymbolicLink(), "构建目录中不能有链接");
+    return file !== index && file !== join(staging, "local-build.txt") && !file.endsWith(".map");
+  } });
+  writeFileSync(marker, buildDescription(index));
   const nextIndex = join(dist, "index.next." + process.pid + ".html");
   copyFileSync(index, nextIndex);
   renameSync(nextIndex, join(dist, "index.html"));

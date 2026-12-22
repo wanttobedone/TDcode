@@ -24,23 +24,24 @@ const history = [
 ];
 const listRef = createRef();
 const noop = () => undefined;
+let formats; // 格式页使用的原生消息。基础流程不设置。
 let update;
 function Fixture() {
   const [mode, change] = useState("normal");
   update = change;
   const active = mode === "switch" ? "unrelated" : threadId;
-  const rows = mode === "switch" ? [row("other", "user", "另一份独立实验")] :
-    mode === "page" ? history.slice(2) : history;
+  const rows = formats ?? (mode === "switch" ? [row("other", "user", "另一份独立实验")] :
+    mode === "page" ? history.slice(2) : history);
   return <div className="flex h-screen min-h-0 flex-col bg-background text-foreground">
     <MessagesTimeline
       listRef={listRef} localHistoryRef={{ environmentId, threadId: active }}
       isWorking={mode === "busy"} latestRun={null} turnDiffSummaries={[]} runs={[]}
       routeThreadKey={environmentId + ":" + active}
       onOpenThread={noop} onForkFromRun={noop} supportsConversationRollback={false}
-      onRevertToTurnCount={noop} isRevertingCheckpoint={false} onImageExpand={noop}
+      onRevertToTurnCount={noop} isRevertingCheckpoint={false} onImageExpand={noop} onRunShellCommand={noop}
       activeThreadEnvironmentId={environmentId} resolvedTheme="light" timestampFormat="locale"
       anchorMessageId={null} onAnchorReady={noop} onAnchorSizeChanged={noop}
-      contentInsetEndAdjustment={0} emptyPlaceholderInset={0} liveFollowEnabled={true}
+      contentInsetEndAdjustment={0} emptyPlaceholderInset={0} liveFollowEnabled={!formats}
       onIsAtEndChange={noop} timelineEntries={rows} />
   </div>;
 }
@@ -55,10 +56,37 @@ async function ready(predicate, name) {
   const deadline = performance.now() + 9000;
   while (!predicate()) {
     if (performance.now() > deadline) throw new Error("等待超时 " + name + " ｜ " + text().slice(0, 210));
-    await new Promise(resolve => requestAnimationFrame(resolve));
+    await frame();
   }
 }
-const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+// 隐藏的 Electron 窗口可能降至每秒一帧。定时器只用来轮询条件，断言仍以实际 DOM 为准。
+const frame = () => new Promise(resolve => {
+  const id = requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+  const timer = setTimeout(() => { cancelAnimationFrame(id); resolve(); }, 48);
+});
+const nextFrame = async () => { await frame(); await frame(); };
+// 原生图标和复制按钮可以出现。原文不能带来外部资源、表单、脚本、事件或危险链接。
+function harmless(el) {
+  const found = el.querySelector("img,source,video,audio,iframe,object,embed,script,form");
+  expect(!found, "补充记录带入了 " + found?.outerHTML.slice(0, 160));
+  expect([...el.querySelectorAll("input")].every(box => box.type === "checkbox" && box.disabled), "补充记录带入了可操作的输入框");
+  expect([...el.querySelectorAll("a[href]")].every(link => /^(?:https?:|mailto:|#|$)/i.test(link.getAttribute("href"))),
+    "补充记录带入了危险链接");
+  expect(![...el.querySelectorAll("*")].some(node => [...node.attributes].some(attr => /^on/i.test(attr.name))),
+    "补充记录带入了事件属性");
+  expect(!("unsafe" in window), "补充记录执行了脚本");
+}
+async function mount() {
+  await setLocale("en");
+  const router = createRouter({ routeTree: createRootRoute({ component: Fixture }),
+    history: createMemoryHistory({ initialEntries: ["/"] }), disableGlobalCatchBoundary: true });
+  await router.load();
+  createRoot(app).render(<GTProvider><RouterProvider router={router}/></GTProvider>);
+}
+async function capture() {
+  document.title = "capture";
+  await ready(() => document.title === "captured", "独立渲染测试帧");
+}
 const finished = () => bar()?.textContent?.includes("本机补充 2 轮") && entries().length === 6;
 const initial = async () => {
   await ready(finished, "补全原消息列表");
@@ -66,7 +94,7 @@ const initial = async () => {
   const positions = ["第 1 轮完成", "已中断", "第二组", "从桌面继续", "黄色便签", "第 4 轮完成"].map(x => text().indexOf(x));
   expect(positions.every((n, i) => n >= 0 && (!i || n > positions[i-1])), "新旧条目的顺序");
   expect(entries().map(e => e.dataset.localRole).join() === "user,assistant,user,assistant,user,assistant", "消息角色");
-  expect(!entries().some(e => e.querySelector("img,svg,script,a,input,form")), "外部原文必须惰性展示");
+  entries().forEach(harmless);
   expect(!text().includes("PRIVATE_") && text().includes("1 个附件请在 Codex 查看"), "工具输出和附件处理");
   expect(entries().every(row => row.getBoundingClientRect().width > 0), "布局宽度");
 };
@@ -83,14 +111,9 @@ async function verify() {
   expect(once.count === 1 && twice.count === 1 && twice.rows.length === 5 && history.length === 4, "重复应用和原数组");
   expect(joinLocalRows(history.slice(0, 2), groups, false).missing, "缺失下边界");
   expect(joinLocalRows(history.toReversed(), groups, false).missing, "边界顺序颠倒");
-  await setLocale("en");
-  const router = createRouter({ routeTree: createRootRoute({ component: Fixture }),
-    history: createMemoryHistory({ initialEntries: ["/"] }), disableGlobalCatchBoundary: true });
-  await router.load();
-  createRoot(app).render(<GTProvider><RouterProvider router={router}/></GTProvider>);
+  await mount();
   await initial();
-  document.title = "capture";
-  await ready(() => document.title === "captured", "独立渲染测试帧");
+  await capture();
   action("切换说明").click();
   await ready(() => text().includes("重启智能体会话") && text().includes("回退原对话"), "切换说明");
   action("收起说明").click();
@@ -129,4 +152,151 @@ async function verify() {
   await initial();
   document.title = "passed";
 }
-void verify().catch(e => { console.error(String(e?.stack ?? e).slice(0, 900)); document.title = "failed"; });
+
+// 格式页。同一份正文分别来自本机日志和原生消息，逐个元素对照两者的实际显示。
+const tags = "h1,h2,h3,p,ul,ol,li,strong,em,code,pre,table,thead,tbody,tr,th,td";
+const traits = ["display", "color", "backgroundColor", "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
+  "whiteSpace", "textAlign", "listStyleType", "maxWidth", "marginTop", "marginBottom", "paddingTop", "paddingLeft",
+  "borderBottomWidth", "borderTopLeftRadius"];
+const shown = el => {
+  const { width, height } = el.getBoundingClientRect();
+  return width > 0 && height > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+};
+const sample = (el, words = el.innerText.trim()) => {
+  const css = getComputedStyle(el);
+  return { tag: el.localName, text: words, shown: shown(el), width: Math.round(el.getBoundingClientRect().width),
+    ...Object.fromEntries(traits.map(key => [key, css[key]])) };
+};
+const look = el => [el, ...el.querySelectorAll(tags)].map(node => sample(node));
+// 正文取同时含有首尾文字的最深元素，不依赖类名，也不会混入时间、按钮和来源标记。
+const body = (el, ...marks) => {
+  const found = [...el.querySelectorAll("*")].findLast(node => marks.every(words => node.textContent.includes(words)));
+  expect(found, "正文缺少「" + marks.join("」或「") + "」");
+  return found;
+};
+// 气泡是正文外第一层有底色的元素。
+const bubble = el => {
+  while (el.parentElement && getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)") el = el.parentElement;
+  return sample(el, "气泡");
+};
+// 虚拟列表会卸载屏外的消息，先按行定位，再等待原生渲染与字体稳定。
+async function reveal(matches, name) {
+  const find = () => listRef.current?.getState().data.findIndex(matches) ?? -1;
+  await ready(() => find() >= 0, name + "进入消息列表");
+  const index = find();
+  const id = listRef.current.getState().data[index].message.id;
+  const element = () => Array.from(document.querySelectorAll("[data-message-id][data-message-role]"))
+    .find(el => el.dataset.messageId === id);
+  listRef.current.scrollToIndex({ index, animated: false, viewPosition: 0 });
+  let last, same = 0;
+  await ready(() => {
+    const el = element();
+    if (!el || !shown(el) || document.fonts.status !== "loaded" || el.querySelector("pre.invisible")) return false;
+    const box = el.getBoundingClientRect();
+    const now = [box.top, box.height, el.querySelectorAll("pre,table").length].join();
+    same = now === last ? same + 1 : 0;
+    last = now;
+    return same >= 3;
+  }, name + "布局稳定");
+  return element();
+}
+const local = async (role, words) => {
+  const el = await reveal(r => r.localRecord && r.message.role === role && r.message.text.includes(words),
+    "本机补充「" + words + "」");
+  expect(el.dataset.localRole === role, "补充消息角色");
+  harmless(el);
+  return el;
+};
+const native = async id => {
+  const el = await reveal(r => r.kind === "message" && !r.localRecord && r.message.id === id, "原生消息 " + id);
+  expect(!el.hasAttribute("data-local-role"), "原生对照行来自 T3");
+  return el;
+};
+// 正文不残留 Markdown 标记。代码逐字相同、保留空格，没有被高度裁掉。
+// 上游会把 iframe 和 script 转成普通文字，所以这里不检查尖括号，它们是否生效由 harmless 判断。
+function intact(el, markdown, name) {
+  const prose = el.cloneNode(true);
+  prose.querySelectorAll("pre,style").forEach(node => node.remove());
+  const words = prose.textContent;
+  const left = /[#*`|]|-{3}|\]\(|\[ \]/.exec(words);
+  expect(!left, name + "残留 Markdown 源码 ｜ " + words.slice(Math.max(0, left?.index - 40), left?.index + 80));
+  const blocks = [...el.querySelectorAll("pre")];
+  const codes = [...markdown.matchAll(/^```\w+\n([\s\S]*?)\n```$/gm)].map(match => match[1]);
+  expect(blocks.map(pre => pre.textContent.replace(/\n$/, "")).join("\n\n") === codes.join("\n\n"), name + "的代码与原文不同");
+  for (const pre of blocks) {
+    expect(shown(pre) && /^(?:pre|pre-wrap|break-spaces)$/.test(getComputedStyle(pre).whiteSpace), name + "的代码不可见或没有保留空格");
+    for (let box = pre; box !== el.parentElement; box = box.parentElement)
+      expect(getComputedStyle(box).overflowY === "visible" || box.scrollHeight <= box.clientHeight + 1, name + "的代码被高度裁掉");
+  }
+}
+// 逐个元素比较标签、文字、可见性、宽度和计算样式。只报告第一处差异，长文本截取差异附近的内容。
+function sameAsNative(actual, expected, name) {
+  const near = (value, other) => {
+    const [a, b] = [value, other].map(v => JSON.stringify(v) ?? "无");
+    let i = 0;
+    while (i < a.length && a[i] === b[i]) i++;
+    return a.slice(Math.max(0, i - 20), i + 80);
+  };
+  for (const [i, want] of expected.entries()) for (const key of Object.keys(want)) {
+    const got = actual[i]?.[key];
+    expect(got === want[key], name + "第 " + (i + 1) + " 处 " + want.tag + " " + JSON.stringify(want.text.slice(0, 16)) + " 的 " + key +
+      " 与原生不同 ｜ 原生 " + near(want[key], got) + " ｜ 本机 " + near(got, want[key]));
+  }
+  expect(actual.length === expected.length, name + "比原生多出元素");
+}
+async function checkLinks(el) {
+  expect(!body(el, "异机会话").closest("a,button"), "显示旧链接不应向其他环境查询会话");
+  const guide = el.querySelector('a[href="https://docs.example.com/guide"]');
+  expect(guide?.textContent === "公开说明", "保留明确的网页链接");
+  // 只截获菜单内容，不打开浏览器，也不使用系统剪贴板。
+  let menu;
+  window.desktopBridge = {
+    getClientPlatform: () => "win32",
+    showContextMenu: async items => { menu = items.map(item => item.id); return null; },
+  };
+  try {
+    guide.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    await ready(() => menu, "保留链接右键菜单");
+    expect(menu.includes("copy-link") && menu.includes("open-external"), "链接应能复制和打开");
+    expect(!menu.some(id => id.endsWith("-thread")), "补充消息不能修改会话关联");
+  } finally { delete window.desktopBridge; }
+}
+async function verifyFormats() {
+  const { ask, weekly, assets, archive } = await (await fetch("/formats.json")).json();
+  formats = [...history.slice(0, 2), row("user-5", "user", ask), row(providerId + 5, "assistant", weekly)];
+  await mount();
+  await ready(() => bar()?.textContent.includes("本机补充 3 轮"), "补全格式样例");
+  const question = el => { const words = body(el, "请用一页汇总", "异常读数"); return [bubble(words), ...look(words)]; };
+  const reply = el => look(body(el, "样本对照周报", "下周继续核对第二组"));
+  const runnable = el => Boolean(el.querySelector('[aria-label="Run in terminal"]'));
+  // 离开视口的行会卸载。沿对话向下逐条当场取样，最后再统一比较。
+  let el = await local("user", "请用一页汇总");
+  expect(el.textContent.includes("Codex 本地"), "补充段落应标明来源");
+  const localAsk = question(el);
+  el = await local("assistant", "样本对照周报");
+  const localReply = reply(el);
+  intact(el, weekly, "本机周报");
+  expect(!runnable(el), "补充记录里的命令不能直接运行");
+  await local("user", "请用一页汇总");
+  await capture();
+  el = await local("assistant", "素材核对记录");
+  intact(el, assets, "本机素材记录");
+  await checkLinks(el);
+  expect(["现场照片", "待补拍", "公开说明", "失效链接", "素材核对完毕"].every(words => el.innerText.includes(words)), "去掉外部资源后仍应保留文字");
+  el = await local("assistant", "完整采样记录");
+  intact(el, archive, "本机长记录");
+  expect(shown(body(el, "以上 56 条均已核对")), "长记录应直接显示到最后一段");
+  const nativeAsk = question(await native("user-5"));
+  el = await native(providerId + 5);
+  const nativeReply = reply(el);
+  // 先确认对照本身有效，避免两边都显示源码时误判为一致。
+  expect(runnable(el), "原生对照应有可运行的命令");
+  expect([...nativeAsk, ...nativeReply].every(node => node.shown), "原生对照没有完整显示");
+  for (const tag of tags.split(",")) expect(nativeReply.some(node => node.tag === tag), "原生对照缺少 " + tag);
+  expect(/本周进展\n+重点/.test(nativeAsk[1].text), "原生提问应保留换行");
+  sameAsNative(localAsk, nativeAsk, "本机提问");
+  sameAsNative(localReply, nativeReply, "本机周报");
+  document.title = "passed";
+}
+void (new URLSearchParams(location.search).has("formats") ? verifyFormats() : verify())
+  .catch(e => { console.error(String(e?.stack ?? e).slice(0, 900)); document.title = "failed"; });

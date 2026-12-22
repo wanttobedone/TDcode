@@ -12,6 +12,13 @@ import { summarize, displayPayload } from "../src/report.mjs";
 
 const s = await setup();
 const tags = Array.from({ length: 6 }, marker);
+// 第三方桌面新增的回复带格式。只核对随机标记会漏掉「源码全在、没有渲染」。
+const secondReply = [
+  "## " + tags[3], "", "**模拟检测** · `ready`", "",
+  "| 模块 | 状态 |", "| --- | --- |", "| 采集 | 正常 |", "",
+  "```text", "A   B", "└───┘", "```", "",
+  "```sh", "echo display-only", "```",
+].join("\n");
 const includes = (record, expected) => assert.deepEqual(tags.map(tag => JSON.stringify(record).includes(tag)),
   tags.map((_, i) => expected.includes(i)));
 const checkRequests = n => assert.deepEqual(s.requests.map(row => row.map(tag => tags.indexOf(tag))),
@@ -36,6 +43,7 @@ async function list(client, threadId) {
 try {
   console.log("隔离测试 · " + execFileSync(s.codex, ["--version"], s.opts).trim());
   for (let i = 0; i < 6; i += 2) s.replies.set(tags[i], tags[i + 1]);
+  s.replies.set(tags[2], secondReply);
   const t3 = await openT3(s);
   const first = await t3.command("thread", "start", "--provider", "codex", "--model", model,
     "--wait", "--title", "Handoff fixture", ".", tags[0]);
@@ -116,7 +124,7 @@ try {
   const messages = readT3().messages;
   assert.equal(messages.find(row => row.id === segment.after).text, tags[1]);
   assert.equal(messages.find(row => row.id === segment.before).text, tags[4]);
-  assert.deepEqual(segment.turns[0].messages.map(m => m.text), tags.slice(2, 4));
+  assert.deepEqual(segment.turns[0].messages.map(m => m.text), [tags[2], secondReply]);
   assert.deepEqual(segment.turns[0].messages.map(m => m.role), ["user", "assistant"]);
   assert.equal(scan().source.parsedBytes, 0);
   explain("同一个 T3 服务端发起第三轮，发给模型的输入包含前两轮原标记各一次，补充位置在第一、三轮之间");

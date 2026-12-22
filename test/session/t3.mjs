@@ -1,5 +1,6 @@
 import { existsSync, watch } from "node:fs";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -74,6 +75,7 @@ export async function openT3(s) {
       "SELECT provider_session_id AS id FROM orchestration_v2_projection_provider_sessions WHERE thread_id=? AND driver='codex'",
     ).all(threadId));
     assert.equal(sessions.length, 1);
+    const commandId = randomUUID();
     const { token } = await command("auth", "session", "issue", "--ttl", "2m",
       "--scope", "orchestration:read", "--scope", "orchestration:operate", "--label", "Temporary test");
     assert(typeof token === "string" && token.length > 0);
@@ -95,10 +97,23 @@ export async function openT3(s) {
         });
       });
       client.send(JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.dispatchCommand", headers: [],
-        payload: { type: "provider-session.detach", commandId: randomUUID(), threadId,
+        payload: { type: "provider-session.detach", commandId, threadId,
           providerSessionId: sessions[0].id, reason: "client-requested" } }));
       await result;
     } finally { client.close(); }
+    // dispatchCommand 确认接收后，由 EffectWorker 异步释放写入权。只等待本次测试命令，
+    // 避免立即恢复时和仍在执行的释放操作竞争。失败时不重发命令，也不清理锁文件。
+    const deadline = performance.now() + 12000;
+    for (;;) {
+      const effect = readSnapshot(join(data, "statev2.sqlite"), db => db.prepare(
+        `SELECT status FROM orchestration_v2_effect_outbox
+         WHERE thread_id=? AND command_id=? AND effect_type='provider-session.detach'`,
+      ).get(threadId, commandId));
+      if (effect?.status === "succeeded") break;
+      assert(effect && ["pending", "running"].includes(effect.status), "测试会话释放失败或没有找到对应任务");
+      assert(performance.now() < deadline, "等待测试会话释放超时");
+      await delay(40);
+    }
   }
   async function render(thread, tags) {
     assert.equal(home, join(s.dir, ".t3"));
@@ -112,7 +127,8 @@ export async function openT3(s) {
     window.stderr.pipe(process.stderr, { end: false });
     const timer = setTimeout(() => window.kill(), 60000);
     try {
-      window.send({ token, thread, tags, port });
+      window.send({ token, thread, tags, port, reply: s.replies.get(tags[2]),
+        candidate: process.argv.includes("--candidate") });
       const [code] = await once(window, "close");
       assert.equal(code, 0, "正式前端隔离验收失败");
     } finally { clearTimeout(timer); }

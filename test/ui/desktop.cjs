@@ -1,6 +1,7 @@
 // 正式 dist 的进程级验收。通过内存 IPC 提供测试身份，禁用外部网络，临时资料目录只用于测试。
 const { app, protocol, session, BrowserWindow, ipcMain } = require("electron");
 const { strict: assert } = require("node:assert");
+const { once } = require("node:events");
 const { join, sep, resolve, extname, basename } = require("node:path");
 const { readFileSync, realpathSync, existsSync } = require("node:fs");
 const home = process.env.FIXTURE_HOME;
@@ -20,14 +21,15 @@ const info = new Promise(resolve => process.once("message", resolve));
 const scrub = s => String(s).replace(/(https?:\/\/[^ \n"']+|[a-z0-9_-]{28,})/ig, "(hidden)").slice(0, 440);
 
 async function run() {
-  const { port, thread, tags, token } = await info;
+  const { port, thread, tags, token, candidate, reply } = await info;
   assert(/^\d+$/.test(port));
   assert(typeof thread === "string" && thread.length && !/[/#?\x00-\x1f]/.test(thread));
   assert([4, 6].includes(tags.length) && tags.every(t => /^FIXTURE_[0-9a-f]{32}$/.test(t)));
+  assert(typeof reply === "string" && reply.includes(tags[3]));
   const { createAudit } = await import("../../src/audit.mjs");
   const { openBridge } = await import("../../src/bridge.mjs");
   const { verifyBuild } = await import("../../src/release.mjs");
-  const dir = realpathSync.native(join(root, "dist"));
+  const dir = realpathSync.native(candidate ? join(root, ".tools", "web-candidate") : join(root, "dist"));
   verifyBuild(dir);
   const audit = createAudit({ t3Home: join(home, ".t3"), codexHome: join(home, ".codex") });
   const { environment } = audit;
@@ -42,7 +44,10 @@ async function run() {
   session.defaultSession.setPermissionRequestHandler((_w, _p, callback) => callback(false));
   session.defaultSession.webRequest.onBeforeRequest((d, cb) => {
     const u = new URL(d.url);
-    if (d.url === "http://127.0.0.1:" + bridge.config.port + "/history") { calls++; return cb({}); }
+    if (d.url === "http://127.0.0.1:" + bridge.config.port + "/history") {
+      if (d.method === "POST") calls++;
+      return cb({});
+    }
     if (d.url.startsWith("t3code://app/") || ["data:", "blob:"].includes(u.protocol) ||
       (["ws:", "http:"].includes(u.protocol) && u.host === base)) return cb({});
     attempts.add(u.hostname);
@@ -70,20 +75,40 @@ async function run() {
   });
   try {
     for (let i = 0; i < 2; i++) {
-      await win.loadURL("t3code://app/#/" + environment + "/" + encodeURIComponent(thread));
+      const previousCalls = calls;
+      if (!i) {
+        await win.loadURL("t3code://app/#/" + environment + "/" + encodeURIComponent(thread));
+      } else {
+        // 再次跳转同一哈希路由可能复用旧文档。强制重载，验证新页面确实重新读取。
+        const loaded = once(win.webContents, "did-finish-load");
+        win.webContents.reloadIgnoringCache();
+        await loaded;
+      }
       const status = await win.webContents.executeJavaScript(`(async tags => {
         const root = document.body;
         const state = () => {
           const hosts = [...document.querySelectorAll("[data-local-role]")];
           const raw = root.innerText ?? "";
+          const reply = hosts.find(h => h.dataset.localRole === "assistant");
+          const markdown = reply?.querySelector(".chat-markdown");
+          const diagram = markdown?.querySelector('[data-language="text"] pre');
+          const native = Boolean(hosts[0]?.querySelector("[data-user-message-bubble] .user-message-markdown") &&
+            markdown?.querySelector("h2")?.textContent.includes(tags[3]) &&
+            markdown.querySelector("strong")?.textContent === "模拟检测" &&
+            markdown.querySelector("table tbody tr td")?.textContent === "采集" &&
+            diagram?.textContent.includes("A   B") && diagram.getBoundingClientRect().width > 0 &&
+            getComputedStyle(diagram).visibility !== "hidden" &&
+            markdown.querySelector('[data-language="sh"] [role="toolbar"]') &&
+            !reply.querySelector('[aria-label="Run in terminal"],[aria-label="在终端中运行"],.lucide-play'));
           return { anchors: tags.map(t => raw.indexOf(t)), roles: hosts.map(h => h.dataset.localRole),
+            native,
             overlay: hosts.map(h => tags.findIndex(t => h.textContent.includes(t))),
             bar: document.querySelector("[data-local-history-bar]")?.textContent ?? "",
             visible: hosts.every(h => h.getBoundingClientRect().width > 0) };
         };
         const matches = () => {
           const r = state();
-          return r.roles.length === 2 && r.anchors.every(n => n >= 0);
+          return r.native && r.roles.length === 2 && r.anchors.every(n => n >= 0);
         };
         if (!matches()) await new Promise(resolve => {
           const timeout = setTimeout(stop, 18000);
@@ -94,18 +119,35 @@ async function run() {
         await new Promise(resolve => { requestAnimationFrame(() => requestAnimationFrame(resolve)); setTimeout(resolve, 300); });
         return state();
       })(${JSON.stringify(tags)})`);
-      if (!status.anchors.every(v => v >= 0) || status.roles.length !== 2) {
+      if (!status.native || !status.anchors.every(v => v >= 0) || status.roles.length !== 2) {
         console.log("界面状态", status, "只读请求", calls, "拦截外部主机数", attempts.size);
-        throw new Error("未显示完整测试会话");
+        throw new Error("未完整显示原生气泡、标题、表格或等宽代码块");
       }
       assert.deepEqual(status.roles, ["user", "assistant"]);
       assert.deepEqual(status.overlay, [2, 3]);
       assert(status.visible && status.bar.includes("本机补充 1 轮"));
       assert(status.anchors.every((v, j) => !j || v > status.anchors[j-1]));
+      assert(calls > previousCalls, "本次加载未重新读取历史");
+      // 在隔离窗口里截获剪贴板写入。两个复制按钮都应给出原文，标题和来源提示不应混入。
+      const copied = await win.webContents.executeJavaScript(`(async () => {
+        const result = [];
+        Object.defineProperty(navigator, "clipboard", { value: {
+          writeText: async text => { result.push(text); },
+        } });
+        document.execCommand = () => false;
+        for (const host of document.querySelectorAll("[data-local-role]")) {
+          const button = host.querySelector('[aria-label="Copy message"], [aria-label="复制消息"]');
+          if (!button) throw new Error("缺少复制消息按钮");
+          button.click();
+          await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        return result;
+      })()`);
+      assert.deepEqual(copied, [tags[2], reply]);
     }
     assert(calls >= 2);
     policy.verify();
-    console.log("✓ 正式前端两次加载服务端的同一测试对话，" + tags.length + " 条消息按顺序可见，2 条由本机补充");
+    console.log("✓ 正式前端两次加载同一测试对话，" + tags.length + " 条消息按顺序可见，原生气泡、标题、表格、等宽代码和复制原文均通过");
     console.log("  外部网络已拦截，发起过外部访问的主机数 " + attempts.size);
   } finally {
     policy.detach();

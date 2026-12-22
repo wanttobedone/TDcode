@@ -1,6 +1,7 @@
+import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
 import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
-import { useEffect, useState } from "react";
+import { createContext, useEffect, useState } from "react";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type Phase = "input" | "reply" | "notice" | "question" | "progress" | "final";
@@ -21,24 +22,25 @@ type Turn = {
 };
 type Segment = { after: string; before: string | null; turns: Turn[] };
 type Snapshot = { thread: string; environment: string; segments: Segment[]; blockers: string[] };
-type Note = { event: Entry; turn: Turn; first: boolean };
+type Note = {
+  phase: Phase;
+  attachments: number;
+  startOfGap: boolean;
+  interrupted: boolean;
+};
 type HistoryRow = Extract<MessagesTimelineRow, { kind: "message" }> & { localRecord: Note };
+
+// 在原生行内部限定可用操作，也覆盖代码块内嵌的 Markdown 预览。
+export const LocalHistoryContext = createContext(false);
 
 export function isLocalRecord(row: MessagesTimelineRow): row is HistoryRow {
   return row.kind === "message" && "localRecord" in row;
 }
 
-const description: Record<Phase, string> = {
-  input: msg("你"),
-  final: msg("Codex"),
-  progress: msg("进度"),
-  question: msg("提问"),
-  reply: msg("你的选择"),
-  notice: msg("通知"),
-};
-
-function recordRow(event: Entry, turn: Turn, first: boolean): HistoryRow {
+function recordRow(turn: Turn, visible: Entry[], index: number, startOfGap: boolean): HistoryRow {
+  const event = visible[index]!;
   const id = MessageId.make("local-codex:" + turn.id + ":" + event.id);
+  const footer = event.role === "assistant" && event.phase !== "progress";
   return {
     kind: "message",
     id,
@@ -46,17 +48,25 @@ function recordRow(event: Entry, turn: Turn, first: boolean): HistoryRow {
     message: {
       id,
       role: event.role,
-      // 虚拟列表只需角色和位置。正文单独交给只读行，避免进入原生朗读、引用或缩略预览。
-      text: "",
+      // 完整原文交给原生消息行，不能在表格、公式或代码围栏中间截断。
+      text: event.text,
+      // 本机日志没有 T3 的结构化引用，避免把旧正文升级为可操作的引用。
+      ...(event.role === "user" ? { context: { version: 1 as const, records: [] } } : {}),
       runId: null,
       streaming: false,
       createdAt: event.at,
       updatedAt: event.at,
     },
-    showAssistantMeta: false,
-    showAssistantCopyButton: false,
+    ...resolveUserMessageGrouping(event, visible[index - 1], visible[index + 1]),
+    showAssistantMeta: footer,
+    showAssistantCopyButton: footer,
     assistantCopyStreaming: false,
-    localRecord: { event, turn, first },
+    localRecord: {
+      phase: event.phase,
+      attachments: event.attachments,
+      startOfGap,
+      interrupted: index === 0 && turn.status === "interrupted",
+    },
   };
 }
 
@@ -86,13 +96,13 @@ export function joinLocalRows(
     }
     const group = insertions.get(before) ?? [];
     for (const turn of segment.turns) {
-      let first = true;
-      for (const entry of turn.messages) {
-        if (!progress && entry.phase === "progress") continue;
-        if (seen.has(entry.id)) continue;
+      const visible = turn.messages.filter((entry) => {
+        if ((!progress && entry.phase === "progress") || seen.has(entry.id)) return false;
         seen.add(entry.id);
-        group.push(recordRow(entry, turn, first));
-        first = false;
+        return true;
+      });
+      for (const index of visible.keys()) {
+        group.push(recordRow(turn, visible, index, group.length === 0));
         count++;
       }
     }
@@ -305,75 +315,32 @@ export function useLocalHistory(
   return { rows: joined.rows, bar };
 }
 
-// 历史内容只作为文本节点呈现。没有外部图片、HTML、模型操作、引用、编辑或回退按钮。
-export function LocalRecordRow({ row }: { row: HistoryRow }) {
+// 每段补充只标明一次来源。正文、气泡、复制按钮和时间都由 T3 生成。
+export function LocalRecordNote({ note }: { note: Note }) {
   const gt = useGT();
-  const m = useMessages();
-  const { event, turn, first } = row.localRecord;
-  const user = event.role === "user";
-  const interrupted = turn.status === "interrupted";
-  const date = new Date(turn.start);
-  const time = new Date(event.at);
-  const two = (value: number) => String(value).padStart(2, "0");
-  const [expanded, setExpanded] = useState(false);
-  const long = event.text.length > 3200;
-  const body =
-    long && !expanded
-      ? event.text.slice(0, 1800).replace(/[\uD800-\uDBFF]$/, "") + "…"
-      : event.text;
-  const when = gt`${{ month: date.getMonth() + 1 }} 月 ${{ day: date.getDate() }} 日 ${{ hh: two(date.getHours()) }}:${{ mm: two(date.getMinutes()) }}`;
+  const { phase, attachments, startOfGap, interrupted } = note;
   return (
-    <div
-      data-timeline-row-id={row.id}
-      data-timeline-row-kind="local-codex"
-      data-local-role={event.role}
-      className="pb-4"
-    >
-      {first ? (
-        <div className="mb-4 mt-1 flex items-center gap-3 text-xs text-muted-foreground">
-          <span className="h-px grow bg-border" />
-          <span>
-            {interrupted ? gt`Codex 本地 · ${{ when }} · 已中断` : gt`Codex 本地 · ${{ when }}`}
-          </span>
-          <span className="h-px grow bg-border" />
+    <>
+      {startOfGap || interrupted ? (
+        <div
+          className="mb-3 flex items-center gap-2 px-1 text-xs text-muted-foreground"
+          data-thread-find-ignore=""
+        >
+          <span className="h-px grow bg-border/70" />
+          <span>{interrupted ? gt`Codex 本地 · 已中断` : gt`Codex 本地`}</span>
+          <span className="h-px grow bg-border/70" />
         </div>
       ) : null}
-      <div className={user ? "flex flex-col items-end" : "flex flex-col items-start"}>
-        <div className="mb-1 text-xs text-muted-foreground">
-          {m(description[event.phase])}　
-          <time dateTime={event.at}>
-            {two(time.getHours())}:{two(time.getMinutes())}:{two(time.getSeconds())}
-          </time>
+      {phase === "question" || phase === "notice" || phase === "progress" ? (
+        <div className="mb-0.5 px-1 text-xs text-muted-foreground" data-thread-find-ignore="">
+          {phase === "question" ? gt`提问` : phase === "notice" ? gt`通知` : gt`进度`}
         </div>
-        <div
-          className={
-            user
-              ? "min-w-0 max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-message-foreground"
-              : event.phase === "progress"
-                ? "w-full text-sm text-muted-foreground"
-                : "w-full text-foreground"
-          }
-        >
-          <div dir="auto" className="select-text whitespace-pre-wrap wrap-anywhere leading-relaxed">
-            {body}
-          </div>
-          {event.attachments ? (
-            <p className="mt-1 text-xs text-muted-foreground">
-              {gt`${{ count: event.attachments }} 个附件请在 Codex 查看`}
-            </p>
-          ) : null}
-          {long ? (
-            <button
-              type="button"
-              aria-expanded={expanded}
-              className={action}
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? gt`收起` : gt`展开全文`}
-            </button>
-          ) : null}
-        </div>
-      </div>
-    </div>
+      ) : null}
+      {attachments > 0 ? (
+        <p className="mb-1 pe-1 text-end text-xs text-muted-foreground" data-thread-find-ignore="">
+          {gt`${{ count: attachments }} 个附件请在 Codex 查看`}
+        </p>
+      ) : null}
+    </>
   );
 }
