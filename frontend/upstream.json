@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/pingdotgg/t3code.git",
+  "tag": "v0.1.17",
+  "commit": "7d83e0cad934e53da313b1e4e410695d9706669d",
+  "node": "26.14.0",
+  "pnpm": "12.26.0"
+}

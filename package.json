@@ -1,0 +1,18 @@
+{
+  "name": "local-thread-history",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.13" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:ui": "node scripts/test-ui.mjs",
+    "test:session": "node scripts/test-session.mjs",
+    "test:desktop": "node scripts/test-session.mjs --desktop",
+    "inspect": "node inspect.mjs",
+    "start": "node start.mjs",
+    "build": "node scripts/build.mjs",
+    "check:upstream": "node scripts/check-upstream.mjs",
+    "verify": "node scripts/verify.mjs"
+  }
+}

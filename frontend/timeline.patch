@@ -1,0 +1,77 @@
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index f496f184..95d13b60 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -38,6 +38,7 @@ import {
+   ThreadId,
+ } from "@t3tools/contracts";
+ import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
++import { isLocalRecord, LocalRecordRow, useLocalHistory } from "./LocalHistory";
+ import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
+ import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
+ import { flushSync } from "react-dom";
+@@ -266,6 +267,7 @@ export interface MessagesTimelineHistoryControls {
+ }
+ 
+ interface MessagesTimelineProps {
++  localHistoryRef?: import("@t3tools/contracts").ScopedThreadRef | null;
+   pendingApprovals?: ReadonlyArray<PendingApproval>;
+   heldApprovalRequestIds?: ReadonlySet<string> | undefined;
+   respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
+@@ -415,6 +417,7 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
+ }
+ 
+ const ConversationTimeline = memo(function ConversationTimeline({
++  localHistoryRef,
+   pendingApprovals = EMPTY_PENDING_APPROVALS,
+   heldApprovalRequestIds,
+   respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
+@@ -794,7 +797,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
+     toolCallVisibility,
+     revealedMessageId,
+   });
+-  const rows = useStableRows(rawRows, listIdentityKey);
++  const stableRows = useStableRows(rawRows, listIdentityKey);
++  const localHistory = useLocalHistory(
++    localHistoryRef,
++    stableRows,
++    isWorking || isCompacting || isRevertingCheckpoint,
++    latestRun?.runId ?? null,
++  );
++  const rows = localHistory.rows;
+   // A long turn can page its user message out; that thread opens at the end like any other.
+   const anchorLastUserMessage =
+     openAtLastUserMessage &&
+@@ -1904,6 +1914,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+   return (
+     <TooltipProvider>
+       {activityAnnouncer}
++      {localHistory.bar}
+       <MarkdownFindContext value={findActive}>
+         <TimelineRowActivityCtx value={activityState}>
+           <TooltipScrollDismissArea
+@@ -2146,6 +2157,7 @@ function getItemType(item: MessagesTimelineRow) {
+ }
+ 
+ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
++  if (isLocalRecord(row)) return <LocalRecordRow key={row.id} row={row} />;
+   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
+   const isWorkLogEvent =
+     row.kind === "event" &&
+diff --git a/apps/web/src/components/chat/ThreadTimeline.tsx b/apps/web/src/components/chat/ThreadTimeline.tsx
+index 1cdc8f6e..f3651dc7 100644
+--- a/apps/web/src/components/chat/ThreadTimeline.tsx
++++ b/apps/web/src/components/chat/ThreadTimeline.tsx
+@@ -60,6 +60,11 @@ export function ThreadTimeline({
+     rememberReadyThreadTimeline({ threadKey: activeThreadKey, entries });
+   }, [activeThreadKey, detailLoading, entries]);
+   return (
+-    <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
++    <MessagesTimeline
++      {...timelineProps}
++      syncing={syncing}
++      timelineEntries={displayedEntries}
++      localHistoryRef={draftEntries === null && !detailLoading && !syncing ? threadDetailRef : null}
++    />
+   );
+ }
