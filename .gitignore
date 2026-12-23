@@ -16,6 +16,10 @@
 **/.env*
 **/.t3/
 **/.codex/
+**/.claude/
+**/.gemini/
+**/.claude.json
+**/chats/session-*.json
 **/auth.json
 **/settings.json
 **/config.toml

@@ -81,6 +81,10 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
   const installed = status();
   assert(installed.every(link => link.backup && link.target === "launcher"));
   assert.equal(manageShortcuts("install", config).changed, 0);
+  // 官方程序单独重建开始菜单时，保留仍有效的桌面入口。
+  copyFileSync(join(installation.backup, "Programs.lnk"), join(config.paths.Programs, "T3 Code (Beta).lnk"));
+  assert.equal(manageShortcuts("install", config).changed, 1);
+  assert.equal(status()[0].hash, installed[0].hash);
   const entry = installation.target;
   const runtime = join(f.folder, "local-history.json");
   const opened = join(f.dir, "opened");
@@ -105,6 +109,7 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
     pid = cfg.pid;
     assert.equal(cfg.environment, environment);
     assert.equal(cfg.nativeHistory, true);
+    assert.deepEqual(cfg.agents, ["codex", "claude", "gemini"]);
     assert.equal(readFileSync(join(f.dir,"beforeOpen"),"utf8"), "true");
     assert.equal(windows("(Get-Process -Id $env:TD_TEST_PID).MainWindowHandle.ToInt64()", {TD_TEST_PID:String(pid)}), "0");
     const response = await fetch("http://127.0.0.1:" + cfg.port + "/history", {

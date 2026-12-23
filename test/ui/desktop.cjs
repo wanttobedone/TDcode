@@ -31,7 +31,9 @@ async function run() {
   const { verifyBuild } = await import("../../src/release.mjs");
   const dir = realpathSync.native(candidate ? join(root, ".tools", "web-candidate") : join(root, "dist"));
   verifyBuild(dir);
-  const audit = createAudit({ t3Home: join(home, ".t3"), codexHome: join(home, ".codex") });
+  const audit = createAudit({ t3Home: join(home, ".t3"), codexHome: join(home, ".codex"),
+    claudeHome: join(home, ".claude"), geminiHome: join(home, ".gemini") });
+  const agent = persisted ? null : (await import("../../src/report.mjs")).agentName(audit.inspect(thread).kind);
   const { environment } = audit;
   assert(/^[-a-z0-9]+$/.test(environment));
   const { nativeQueue } = await import("../../src/native-queue.mjs");
@@ -77,6 +79,35 @@ async function run() {
       nodeIntegration: false, backgroundThrottling: false } });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   const policy = bridge ? await require("./production-headers.cjs")(win, bridge.config.port) : null;
+  async function expectPreviewState(state) {
+    const result = await win.webContents.executeJavaScript(`(async expected => {
+      const until = performance.now() + 12000;
+      do {
+        const label = document.querySelector("[data-local-history-options]")?.innerText;
+        if (label?.includes(expected) && document.querySelectorAll("[data-local-role]").length === 2)
+          return true;
+        await new Promise(r => setTimeout(r, 40));
+      } while (performance.now() < until);
+      return false;
+    })(${JSON.stringify(state)})`);
+    assert(result, "预览状态不正确，应为 " + state);
+  }
+  async function clickRevoke() {
+    const clicked = await win.webContents.executeJavaScript(`(async () => {
+      const until = performance.now() + 5000;
+      do {
+        if (document.querySelector('[role="alertdialog"]')) return false;
+        const revoke = [...document.querySelectorAll("button")].find(b => b.innerText === "撤销安排");
+        if (revoke && document.body.innerText.includes("待写入 T3")) {
+          revoke.click();
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 40));
+      } while (performance.now() < until);
+      return false;
+    })()`);
+    assert(clicked, "再次同步应该先显示进度，只有选择撤销才确认取消");
+  }
   async function respondToOffer(cancelling) {
     const before = queue.list().length;
     const result = await win.webContents.executeJavaScript(`(async cancel => {
@@ -86,7 +117,8 @@ async function run() {
         if (dialog?.innerText.includes(cancel ? "取消这次写入" : "永久保存到原 T3 对话")) {
           const buttons = [...dialog.querySelectorAll("button")];
           if (buttons.length !== 2 || !dialog.innerText.includes("1") ||
-            (!cancel && !dialog.innerText.includes("先备份"))) return false;
+            (!cancel && (!dialog.innerText.includes("先备份") ||
+              !dialog.innerText.includes(${JSON.stringify(agent)})))) return false;
           buttons[1].click();
           return true;
         }
@@ -164,7 +196,16 @@ async function run() {
           return true;
         })(${JSON.stringify(thread)})`);
         assert(ready, "未找到目标会话的侧栏行");
-        if (testApproval) await respondToOffer(false);
+        if (testApproval) {
+          await respondToOffer(false);
+          await expectPreviewState("待写入");
+          const loaded = once(win.webContents, "did-finish-load");
+          win.webContents.reloadIgnoringCache();
+          await loaded;
+          await expectPreviewState("待写入");
+          assert.equal(queue.list().length, 1);
+          console.log("✓ 完全重载后，已确认的两条消息仍在，待写入状态和原确认均保留");
+        }
       }
       const status = await win.webContents.executeJavaScript(`(async tags => {
         const root = document.body;
@@ -206,6 +247,9 @@ async function run() {
         throw new Error("未完整显示原生气泡、标题、表格或等宽代码块");
       }
       assert.deepEqual(status.roles, ["user", "assistant"]);
+      assert(await win.webContents.executeJavaScript(
+        `document.querySelector("[data-local-history-options]")?.innerText.includes(${JSON.stringify(agent + " 本地")})`),
+        "补充记录的智能体名称错误");
       assert.deepEqual(status.overlay, [2, 3]);
       assert(status.visible && !status.bar);
       assert(status.anchors.every((v, j) => !j || v > status.anchors[j-1]));
@@ -221,8 +265,10 @@ async function run() {
         while (calls === before && Date.now() < deadline) await new Promise(r=>setTimeout(r,40));
         assert(calls > before, "标题菜单没有调用同步工具");
         if (testApproval) {
+          await clickRevoke();
           await respondToOffer(true);
-          console.log("✓ 侧栏右键确认一次保存，标题菜单再次同步可撤销，实际数据库尚未写入");
+          await expectPreviewState("预览");
+          console.log("✓ 再次同步只显示状态，主动撤销后恢复预览，实际数据库尚未写入");
         }
         assert.equal(menus.length, 2);
         for (const items of menus) {

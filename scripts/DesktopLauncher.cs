@@ -85,7 +85,8 @@ internal static class DesktopLauncher
         try
         {
             var path = Path.Combine(Root, @".local\pending-imports");
-            if (!Directory.Exists(path) || Directory.GetFiles(path, "*.json").Length == 0) return;
+            if (!Directory.Exists(path) || (Directory.GetFiles(path, "*.json").Length == 0 &&
+                Directory.GetFiles(path, "*.inflight").Length == 0)) return;
             using (var child = Process.Start(HiddenNode("scripts/import-on-start.mjs --pending")))
             {
                 // Never interrupt a backup or a database transaction to meet a startup timeout.
@@ -99,6 +100,8 @@ internal static class DesktopLauncher
             : result == 4 ? "历史已写入，复核未完成。已保留本机备份，请先核对原对话，不要重复导入。"
             : result == 5 ? "会话状态或内容已变化，暂未写入。请在原对话右键核对并重新确认。"
             : result == 6 ? "T3 版本已变化，已跳过历史导入。请先更新同步工具。"
+            : result == 7 ? "部分对话已保存，其他对话暂未写入。请右键各条原对话核对同步状态。"
+            : result == 8 ? "有一笔写入状态无法确定，已阻止自动重试。请保留本机备份并核对原对话。"
             : "历史导入未完成。请检查存储空间、备份和同步工具，T3 将继续打开。";
         MessageBox.Show(message, "T3 Code · 同步会话", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }

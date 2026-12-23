@@ -50,21 +50,50 @@ test("only a confirmed manual preview can reserve an exact prefix, without writi
   const [ticket] = queue.list();
   assert.equal(queue.list().length, 1);
   assert.equal((await (await post("offer")).json()).offer.pending, true);
+  const staged = await (await query()).json();
+  assert.equal(staged.staged, 1);
+  assert.equal(staged.previewMarker, audit.plan(thread).rows.at(-1).id.slice(-64));
+  assert.equal(staged.offer, undefined);
   assert.doesNotMatch(JSON.stringify(ticket), /继续上次|第 2 轮|\.sqlite|\.jsonl/);
   assert.deepEqual(readFileSync(f.state), before);
   assert.deepEqual(readFileSync(f.log), source);
   f.append(turn(3));
   const plan = audit.plan(thread);
   const subset = authorizedPlan(plan, ticket);
+  const extended = await (await query()).json();
+  assert.equal(extended.staged, 1);
+  assert.equal(extended.segments[0].turns.length, 2);
+  assert.notEqual(extended.previewMarker, staged.previewMarker);
   assert.equal(subset.turns, 1);
   assert.equal(subset.rows.length, offer.messages);
   assert.equal(subset.deferred.length, 2);
   assert(!subset.rows.some(r => r.text.includes("第 3 轮")));
   assert.throws(() => authorizedPlan({...plan, rows:plan.rows.toReversed()}, ticket), /approval-changed/);
   assert.equal((await (await post("cancel", approved)).json()).pending, false);
+  assert.equal((await (await query()).json()).staged, undefined);
   assert.equal((await post("reserve", approved)).status, 409);
   assert.deepEqual(queue.list(), []);
   assert.deepEqual(readFileSync(f.state), before);
+});
+
+test("a changed preview cannot inherit approval or prevent cancellation of the old batch", async t => {
+  const f = fixture(t, { extra: turn(2) });
+  const audit = createAudit(f.homes);
+  const queue = nativeQueue(join(f.dir, "pending"), audit);
+  const ticket = queue.approve(thread, audit.plan(thread).digest);
+  const { query, endpoint } = await bridgeFixture(t, audit, queue);
+  const post = (name, params) => query(params, {}, "POST", endpoint.replace("history", name));
+  writeFileSync(f.log, readFileSync(f.log, "utf8").replaceAll("第 2 轮完成", "另一份记录"));
+  assert.deepEqual((await (await query()).json()).segments, []);
+  const changed = await (await post("offer")).json();
+  assert.equal(changed.staged, undefined);
+  assert.deepEqual(changed.segments, []);
+  assert.equal(changed.offer.pending, true);
+  assert.equal(changed.offer.hold, "approval-changed");
+  const decision = { thread, environment, digest: ticket.digest };
+  assert.equal((await post("reserve", decision)).status, 409);
+  assert.equal((await post("cancel", decision)).status, 200);
+  assert.equal(queue.pending(thread), null);
 });
 
 test("read-only launches do not expose any deferred import routes", async t => {

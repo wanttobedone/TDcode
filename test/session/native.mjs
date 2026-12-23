@@ -11,6 +11,7 @@ import { nativeQueue } from "../../src/native-queue.mjs";
 import { openT3 } from "./t3.mjs";
 import { marker, openCodex } from "./local.mjs";
 import { turn } from "../fixture.mjs";
+import { testStartup } from "./startup.mjs";
 
 // 仅在刚创建的虚构会话里生成跨页历史，包含重复问题、进度、附件、中断及恢复。
 function longHistory(s, native, last) {
@@ -131,10 +132,17 @@ export async function checkNative(s, thread, tags) {
   const batch = audit().plan(thread);
   assert.equal(batch.turns, 12);
   assert.equal(batch.rows.length, 292);
-  queue.approve(thread, batch.digest);
-  later();
-  const [history] = await applyPending(settings);
+  let history;
+  if (process.argv.includes("--desktop")) {
+    history = testStartup(s, directory => nativeQueue(directory, audit()).approve(thread, batch.digest), later);
+  } else {
+    queue.approve(thread, batch.digest);
+    later();
+    [history] = await applyPending(settings);
+  }
   assert.equal(history.messages, 292);
+  assert.equal(inspect().segments[0].afterPersisted, batch.rows.at(-1).id);
+  assert.equal(inspect().previewMarker, audit().plan(thread).rows.at(-1).id.slice(-64));
   assert.equal(audit().plan(thread).rows.length, 2);
   const all = read();
   assert.equal(all.messages.filter(m => m.text === final).length, 1);

@@ -26,6 +26,8 @@ const history = [
   row("user-1", "user", "继续上次的实验"), row(providerId + 1, "assistant", "第 1 轮完成"),
   row("user-4", "user", "回到原对话，下一步呢？"), row(providerId + 4, "assistant", "第 4 轮完成"),
 ];
+const oldImport = "tdcode:history:v1:final:" + "1".repeat(64);
+const saved = [row(oldImport, "assistant", "上次已保存"), ...history.slice(2)];
 const listRef = createRef();
 const noop = () => undefined;
 let formats; // 格式页使用的原生消息。基础流程不设置。
@@ -35,7 +37,7 @@ function Fixture() {
   update = change;
   const active = mode === "switch" ? "unrelated" : threadId;
   const rows = formats ?? (mode === "switch" ? [row("other", "user", "另一份独立实验")] :
-    mode === "page" ? history.slice(2) : history);
+    mode === "page" ? history.slice(2) : mode === "saved" ? saved : history);
   return <div className="flex h-screen min-h-0 flex-col bg-background text-foreground">
     <MessagesTimeline
       listRef={listRef} localHistoryRef={{ environmentId, threadId: active }}
@@ -205,6 +207,46 @@ async function verify() {
   await ready(() => !bar() && !entries().length, "生成期间");
   update("normal");
   await initial();
+  // 第一批已入库，分页仅剩最后一条已保存的消息。预览后切走、返回，第二批仍可见。
+  window.fetch = async (...args) => {
+    const res = await original(...args);
+    if (!String(args[0]).endsWith("/history") || !res.ok) return res;
+    const snapshot = await res.json();
+    snapshot.persisted = 1;
+    snapshot.staged = 1;
+    snapshot.previewMarker = "2".repeat(64);
+    snapshot.segments[0].afterPersisted = oldImport;
+    return Response.json(snapshot);
+  };
+  update("saved");
+  await ready(() => text().includes("上次已保存"), "已保存第一批");
+  await sync();
+  await ready(() => finished() && text().includes("待写入") && text().includes("预览"), "仅第一轮已确认");
+  update("switch");
+  await ready(() => !entries().length && text().includes("另一份独立实验"), "切离已保存对话");
+  update("saved");
+  await ready(() => finished() && text().includes("上次已保存") && text().includes("待写入"),
+    "保留新一批预览并使用已保存的末条作为分页边界");
+  // 手动再次核对已确认的对话时，瞬时忙碌不能清掉已显示的预览或误撤销。
+  window.fetch = async url => url === "/local-history.json"
+    ? Response.json({ environment:environmentId, port:12345, protocol:1, token:"a".repeat(64), nativeHistory:true })
+    : Response.json({ environment:environmentId, thread:threadId, segments:[], blockers:["busy"],
+      offer:{ turns:1, messages:2, hold:"busy", pending:true, digest:"b".repeat(64) } });
+  await sync();
+  await nextFrame();
+  expect(finished() && text().includes("待写入") && toasts.at(-1).includes("本地记录正忙"),
+    "瞬时锁冲突不抹除已确认的预览");
+  let unavailable = 0;
+  window.fetch = async url => {
+    if (url === "/local-history.json") return original(url);
+    unavailable++;
+    return Response.json({ error:"unavailable" }, { status:409 });
+  };
+  await sync();
+  await nextFrame();
+  expect(unavailable === 3 && finished() && text().includes("待写入") &&
+    toasts.at(-1).includes("暂时无法读取本机记录"), "短暂失去文件时重试后仍保留已显示的对话");
+  window.fetch = original;
   document.title = "passed";
 }
 

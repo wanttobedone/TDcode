@@ -1,5 +1,6 @@
 import { check, isId } from "./errors.mjs";
-import { excludePersisted } from "./native-plan.mjs";
+import { excludePersisted, previewMarker } from "./native-plan.mjs";
+import { pairAgentTurns } from "./agent-alignment.mjs";
 
 const assistantPrefix = "message:provider:codex:native-item:";
 const running = new Set(["active", "pending", "preparing", "queued", "running", "starting", "waiting", "streaming"]);
@@ -15,14 +16,20 @@ export function normalizeMessage(message) {
 const tailIssues = new Set(["active", "partial", "overlap", "unknown-item", "empty-turn"]);
 
 export function compareHistory(t3, native) {
-  return excludePersisted(t3, compareWithTail(t3, native));
+  const kind = t3.binding.kind ?? "codex";
+  const pairs = kind === "codex" ? null : pairAgentTurns(t3, native);
+  const compared = compareWithTail(t3, native, pairs);
+  const result = excludePersisted(t3, { ...compared, kind });
+  if (result.segments.length && (!result.blockers.length || result.prefixOnly))
+    result.previewMarker = previewMarker(t3.binding, result);
+  return result;
 }
 
-function compareWithTail(t3, native) {
-  const full = compareAll(t3, native);
+function compareWithTail(t3, native, pairs) {
+  const full = compareAll(t3, native, pairs);
   if (!full.blockers.length || !full.blockers.every(code => tailIssues.has(code))) return full;
 
-  const shared = new Set(t3.turns.map(t => t.nativeId));
+  const shared = new Set(t3.turns.map(t => pairs ? pairs.get(t.id)?.candidate.id : t.nativeId));
   let pending = native.turns.findIndex(t => t.status === "open" ||
     (!shared.has(t.id) && (t.unrecognized || !t.messages.length)));
   if (pending < 0 && !native.partial) return full;
@@ -35,12 +42,12 @@ function compareWithTail(t3, native) {
     turns: pending < 0 ? native.turns : native.turns.slice(0, pending),
     partial: false,
     warnings: native.warnings.filter(code => code !== "overlap" || pending < 0),
-  });
+  }, pairs);
   if (earlier.blockers.length || !earlier.segments.length) return full;
   return { ...full, segments: earlier.segments, prefixOnly: true };
 }
 
-function compareAll(t3, native) {
+function compareAll(t3, native, pairs) {
   const { binding, runs, turns, items, messages } = t3;
   check(binding.nativeId === native.nativeId, "wrong-session");
   const blockers = new Set(native.warnings);
@@ -48,8 +55,11 @@ function compareAll(t3, native) {
   const byRun = new Map(boundRuns.map(r => [r.id, r]));
   const byMessage = new Map(messages.map(m => [m.id, m]));
   const byKey = new Map(items.filter(i => i.messageId).map(i => [i.messageId, i]));
-  const byNative = new Map(items.filter(i => i.nativeId).map(i => [i.nativeId, i]));
-  const byTurn = new Map(turns.map(t => [t.nativeId, t]));
+  // 不同驱动可能复用原生条目编号，特别是基于序号生成的弱编号。
+  const nativeItems = items.filter(i => i.nativeId && (!i.driver || i.driver === (binding.driver ?? "codex")));
+  const byNative = new Map(nativeItems.map(i => [i.nativeId, i]));
+  const keyOf = t => pairs ? pairs.get(t.id)?.candidate.id : t.nativeId;
+  const byTurn = new Map(turns.map(t => [keyOf(t), t]));
   const positions = new Map(native.turns.map((t, i) => [t.id, i]));
   const nativeKeys = new Set();
   const represented = new Set();
@@ -69,15 +79,15 @@ function compareAll(t3, native) {
       runs.some(r => running.has(r.status)) || running.has(binding.status)) blockers.add("active");
   if (!running.has(binding.status) && !["idle", "not_loaded"].includes(binding.status)) blockers.add("turn-status");
   if (byKey.size !== items.filter(i => i.messageId).length ||
-      byNative.size !== items.filter(i => i.nativeId).length ||
+      byNative.size !== nativeItems.length ||
       byMessage.size !== messages.length || byRun.size !== boundRuns.length) blockers.add("identity-conflict");
   if (boundRuns.some(r => r.status === "rolled_back")) blockers.add("branch");
   if (!turns.length || byTurn.size !== turns.length) blockers.add("alignment");
   let prior = -1;
   for (const t of turns) {
-    const index = positions.get(t.nativeId);
-    if (t.strength !== "strong" || !isId(t.nativeId) || !byRun.has(t.run) || t.dropped ||
-        (t.driver && t.driver !== "codex") || (t.session && t.session !== binding.nativeId) ||
+    const index = positions.get(keyOf(t));
+    if ((pairs ? !pairs.has(t.id) : t.strength !== "strong") || !isId(t.nativeId) || !byRun.has(t.run) || t.dropped ||
+        (t.driver && t.driver !== (binding.driver ?? "codex")) || (t.session && t.session !== binding.nativeId) ||
         index === undefined || index <= prior || usedRuns.has(t.run)) blockers.add("alignment");
     else prior = index;
     usedRuns.add(t.run);
@@ -103,7 +113,8 @@ function compareAll(t3, native) {
     const bound = byTurn.get(turn.id);
     const run = byRun.get(bound?.run);
     let anchor = null;
-    const normalized = turn.messages.map(normalizeMessage);
+    const pair = pairs?.get(bound?.id);
+    const normalized = pairs ? turn.messages : turn.messages.map(normalizeMessage);
     for (const m of normalized) {
       if (m.clientId) {
         if (seenClientIds.has(m.clientId)) blockers.add("duplicate-client");
@@ -111,7 +122,8 @@ function compareAll(t3, native) {
       }
       if (nativeKeys.has(m.id)) blockers.add("duplicate-id");
       nativeKeys.add(m.id);
-      const row = byNative.get(m.id);
+      const matched = pair?.final === m ? pair.item : null;
+      const row = matched ?? byNative.get(m.id) ?? m.aliases?.map(id => byNative.get(id)).find(Boolean);
       // 用户消息有独立 client_id，不能对用户套用助手消息的前缀。
       const candidate = byMessage.get(m.key) ?? byMessage.get(row?.messageId) ?? byMessage.get(m.id);
       if (!bound) {
@@ -143,7 +155,8 @@ function compareAll(t3, native) {
         if (candidate.author !== "agent" || candidate.role !== "user") review.missingFromTimeline++;
         continue;
       }
-      if (m.role === "assistant" && item.nativeId && item.nativeId !== m.id) {
+      if (m.role === "assistant" && item.nativeId && item.nativeId !== m.id &&
+          item !== matched && !m.aliases?.includes(item.nativeId)) {
         blockers.add("identity-conflict");
         continue;
       }
@@ -154,6 +167,7 @@ function compareAll(t3, native) {
         characters: [...m.text].length };
     }
     if (bound) {
+      if (pairs && (!pair || !seenMatched.has(pair.item.messageId))) blockers.add("alignment");
       const firstItem = byKey.get(run?.userId);
       const current = { anchor, ordinal: run?.ordinal,
         first: firstItem?.run === run?.id && firstItem?.type === "user_message" ? run?.userId : null };
@@ -161,6 +175,7 @@ function compareAll(t3, native) {
       prev = current;
       continue;
     }
+    if (turn.internal) blockers.add("alignment");
     if (turn.status === "open") continue;
     if (!["completed", "interrupted"].includes(turn.status)) blockers.add("turn-status");
     if (turn.unrecognized) blockers.add("unknown-item");

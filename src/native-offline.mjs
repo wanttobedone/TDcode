@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { closeSync, constants, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync,
   realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { check, parseRecord, safeCode } from "./errors.mjs";
@@ -26,7 +27,7 @@ export async function withOwner(home, work) {
     return [s.dev, s.ino, s.birthtimeNs].join("/");
   };
   const identity = [stamp(file), stamp(lock)];
-  const db = new DatabaseSync(lock, { timeout: 250, allowExtension: false });
+  const db = new DatabaseSync(lock, { timeout: 1800, allowExtension: false });
   try {
     try { db.exec("BEGIN EXCLUSIVE"); }
     catch (err) {
@@ -55,31 +56,30 @@ const noJournal = file => ["-wal", "-journal"].every(suffix =>
   !existsSync(file + suffix) || lstatSync(file + suffix).size === 0);
 const save = (file, data) => writeFileSync(file, JSON.stringify(data), { mode: 0o600, flag: "wx", flush: true });
 
-export async function applyPending({ homes, directory, backups, writer }) {
+export async function applyPending({ homes, directory, backups, writer, onSkipped, onApplied }) {
   const audit = createAudit(homes);
   const queue = nativeQueue(directory, audit);
-  const tickets = queue.list();
+  const tickets = queue.list(onSkipped);
   if (!tickets.length) return [];
   const write = writer ?? await loadHistoryWriter();
   return withOwner(homes.t3Home, async ({ file, owned }) => {
     const results = [];
     for (const ticket of tickets) {
-      let folder;
+      let folder, claim, sequence, before;
       let committed = false;
       try {
         const { thread, digest } = ticket;
         const plan = authorizedPlan(audit.plan(thread, ticket.environment), ticket);
-        const before = readT3Snapshot(homes.t3Home, thread);
+        before = readT3Snapshot(homes.t3Home, thread);
         folder = newFolder(backups);
-        const sequence = await snapshotHome(homes.t3Home, folder);
+        sequence = await snapshotHome(homes.t3Home, folder);
         const archived = databaseOf(folder);
         const captured = createAudit({ ...homes, t3Home: folder });
         authorizedPlan(captured.plan(thread, ticket.environment), ticket);
         const backupHash = fileDigest(archived);
         save(join(folder, "before.json"), { ...ticket, sequence, backupHash });
         check(sequenceOf(file) === sequence && owned() && plan.sameSource(), "source-changed");
-        // 一次性授权在提交前消耗。进程异常退出也不会在下次启动重复执行。
-        queue.cancel(thread, digest);
+        claim = queue.claim(thread, digest);
         const stats = await write(file, { ...plan, sameSource: () => owned() && plan.sameSource() }, sequence);
         committed = true;
         const summary = verifyImport(homes, before, plan, stats);
@@ -87,13 +87,26 @@ export async function applyPending({ homes, directory, backups, writer }) {
         const afterHash = noJournal(file) ? fileDigest(file) : null;
         const receipt = { ...summary, sequence: stats.sequence, afterHash };
         save(join(folder, "applied.json"), receipt);
+        claim.finish();
         results.push({ ...summary, backup: basename(folder) });
+        onApplied?.(results.at(-1));
       } catch (error) {
-        // 事务完成后绝不盲目重试或用整库覆盖新记录。
-        const code = committed ? "verify-after-commit" : safeCode(error);
+        // 仅能证实整笔事务未落库时归还原确认。状态不明时留下凭据，绝不自动重放。
+        let code = committed ? "verify-after-commit" : safeCode(error);
+        if (claim && !committed) {
+          try {
+            check(owned() && verifyDatabase(file) === sequence &&
+              isDeepStrictEqual(readT3Snapshot(homes.t3Home, ticket.thread), before), "approval-inflight");
+            claim.rollback();
+          } catch { code = "approval-inflight"; }
+        }
         if (folder) save(join(folder, "error.json"), { code, committed });
-        if (committed) check(false, code);
-        throw error;
+        if (committed || code === "approval-inflight") check(false, code);
+        // 本条绑定、来源或确认失效，不应阻止另一条独立且已确认的对话。
+        if (!onSkipped || !owned() || ["unsupported-version", "integrity", "disk-space",
+          "server-running", "invalid-backup", "invalid-projection", "database", "unexpected"].includes(code))
+          throw error;
+        onSkipped(error);
       }
     }
     return results;

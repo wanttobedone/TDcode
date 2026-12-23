@@ -68,12 +68,12 @@ export async function openT3(s) {
     } finally { clearTimeout(timer); }
   }
   // 仅在本次临时配置里模拟命令面板的“重启智能体会话”。产品端不包含这个写入入口。
-  async function detach(threadId) {
+  async function detach(threadId, driver = "codex") {
     assert.equal(home, join(s.dir, ".t3"));
     assert(s.dir.startsWith(join(root, ".tmp", "fixture-")));
     const sessions = readSnapshot(join(data, "statev2.sqlite"), db => db.prepare(
-      "SELECT provider_session_id AS id FROM orchestration_v2_projection_provider_sessions WHERE thread_id=? AND driver='codex'",
-    ).all(threadId));
+      "SELECT provider_session_id AS id FROM orchestration_v2_projection_provider_sessions WHERE thread_id=? AND driver=?",
+    ).all(threadId, driver));
     assert.equal(sessions.length, 1);
     const commandId = randomUUID();
     const { token } = await command("auth", "session", "issue", "--ttl", "2m",

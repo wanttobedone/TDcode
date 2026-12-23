@@ -148,11 +148,11 @@ async function run() {
                 const removed = await other.webContents.executeJavaScript(`(() => {
                   const keys = Object.keys(localStorage).filter(k => k.startsWith("local-history.v1."));
                   if (keys.length !== 1 || !/^local-history[.]v1[.][0-9a-f]{64}$/.test(keys[0]) ||
-                    localStorage.getItem(keys[0]) !== "1") return false;
+                    !/^(?:1|[0-9a-f]{64})$/.test(localStorage.getItem(keys[0]))) return false;
                   localStorage.removeItem(keys[0]);
                   return true;
                 })()`);
-                assert(removed, "本机开关应只含编号摘要和启用标记");
+                assert(removed, "本机开关应只含摘要或启用标记");
                 await win.webContents.executeJavaScript('document.title="paused-other"');
               } catch (error) { fail(error); }
               finally { other.destroy(); }

@@ -1,5 +1,8 @@
 import { check } from "./errors.mjs";
 
+export const agentName = kind => kind === "claude" ? "Claude Code" :
+  kind === "gemini" ? "Gemini CLI" : "Codex";
+
 const last8 = value => typeof value === "string" && /^[\w-]+$/.test(value) ? value.slice(-8) : null;
 
 function countKinds(messages) {
@@ -13,6 +16,7 @@ export function summarize(result) {
   const all = turns.flatMap(t => t.messages);
   const last = result.lastCommon;
   return {
+    agent: agentName(result.kind),
     state: result.blockers.length ? "hold" : all.length ? "preview" : "no-new-turns",
     ...(result.prefixOnly ? { prefixOnly: true } : {}),
     ...(result.persisted ? { persisted: result.persisted } : {}),
@@ -39,7 +43,7 @@ export function renderPreview(result) {
   const r = summarize(result);
   const lines = [
     "本地对话核查 · 只读 · UTC+8",
-    `T3 消息 ${r.t3.allMessages}，当前 Codex 绑定 ${r.t3.inBinding}。原生会话 ${r.source.turns} 轮。`,
+    `T3 消息 ${r.t3.allMessages}，当前 ${r.agent} 绑定 ${r.t3.inBinding}。原生会话 ${r.source.turns} 轮。`,
     r.common ? `最后共同消息  ${dateTime(r.common.at)}  …${r.common.idTail}  ${r.common.characters} 字符`
       : "尚未定位共同消息",
     ...(r.persisted ? [`已保存在原 T3 对话中  ${r.persisted} 轮`] : []),
@@ -72,12 +76,14 @@ export function replyText(text) {
 // 仅经过本机受限通道发送新增问答。无工具参数、附件地址、项目路径元数据或共享历史的副本。
 export function displayPayload(result) {
   check(Array.isArray(result.blockers), "bad-record");
-  const payload = { blockers: result.blockers, segments: [], review: result.review };
+  const payload = { kind: result.kind ?? "codex", blockers: result.blockers, segments: [], review: result.review };
   if (result.persisted) payload.persisted = result.persisted;
   if (result.blockers.length && !result.prefixOnly) return payload;
+  if (result.previewMarker) payload.previewMarker = result.previewMarker;
   if (result.prefixOnly) payload.prefixOnly = true;
   payload.segments = result.segments.map(s => ({
     after: s.after, before: s.before,
+    ...(s.afterPersisted ? { afterPersisted: s.afterPersisted } : {}),
     turns: s.turns.map(t => ({
       id: t.id, start: t.start, end: t.end, status: t.status,
       messages: t.messages.map(m => ({

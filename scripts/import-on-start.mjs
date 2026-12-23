@@ -9,6 +9,7 @@ import { applyPending, restoreImport } from "../src/native-offline.mjs";
 import { nativeQueue } from "../src/native-queue.mjs";
 import { authorizedPlan } from "../src/native-plan.mjs";
 
+let saved = 0;
 try {
   const [action, name, ...rest] = process.argv.slice(2);
   check(process.platform === "win32" && process.env.LOCALAPPDATA && !rest.length, "invalid-request");
@@ -28,8 +29,10 @@ try {
       cwd: join(root, "vendor", "t3code"), stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true, encoding: "utf8", timeout: 12000,
     }).trim();
-    check(git("rev-parse", "HEAD") === pinned.commit, "unsupported-version");
-    git("diff", "--quiet", pinned.commit, "--", "apps/server/src", "packages");
+    try {
+      check(git("rev-parse", "HEAD") === pinned.commit, "unsupported-version");
+      git("diff", "--quiet", pinned.commit, "--", "apps/server/src", "packages");
+    } catch { check(false, "unsupported-version"); }
     if (action === "--check") {
       const audit = createAudit(options.homes);
       const tickets = nativeQueue(options.directory, audit).list();
@@ -40,14 +43,26 @@ try {
       }
       console.log("待处理 " + tickets.length + " 条对话。只读核对完成。");
     } else {
-      const applied = await applyPending(options);
-      for (const item of applied) console.log("已写入 " + item.turns + " 轮，本机备份 " + item.backup);
+      const skipped = [];
+      await applyPending({ ...options,
+        onApplied(item) {
+          saved++;
+          console.log("已写入 " + item.turns + " 轮，本机备份 " + item.backup);
+        },
+        onSkipped(error) { skipped.push(safeCode(error)); },
+      });
+      if (skipped.length) {
+        console.warn("已保存 " + saved + " 条对话，跳过 " + skipped.length + " 项。");
+        if (skipped.includes("approval-inflight")) check(false, "approval-inflight");
+        check(false, saved ? "partial-batch" : skipped[0]);
+      }
     }
   }
 } catch (error) {
   const code = safeCode(error);
   console.error("本机历史操作未完成（" + code + "）。");
-  process.exitCode = code === "server-running" ? 3 : code === "verify-after-commit" ? 4 :
+  process.exitCode = code === "verify-after-commit" ? 4 : code === "approval-inflight" ? 8 :
+    saved ? 7 : code === "server-running" ? 3 :
     code === "approval-changed" || code === "unsafe-history" ? 5 :
     code === "unsupported-version" ? 6 : 1;
 }

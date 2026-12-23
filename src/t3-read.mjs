@@ -5,6 +5,9 @@ import { check, isId, parseRecord } from "./errors.mjs";
 
 const prefix = "orchestration_v2_projection_";
 
+// ACP Registry 也承载其他智能体。这里只选择可能的读取器，随后还须核对 Gemini 完整会话编号和消息。
+const sources = new Map([["codex", "codex"], ["claudeAgent", "claude"], ["acpRegistry", "gemini"]]);
+
 // 交给 SQLite 处理 WAL。在一个短读事务中读取一份一致快照，不复制或 checkpoint 活库。
 export function readSnapshot(path, read) {
   const db = new DatabaseSync(path, {
@@ -41,14 +44,17 @@ export function resolveBinding(thread, candidates) {
   check(!entry.forkedFrom, "branch");
   check(!entry.pendingBackgroundTasks?.length, "active");
   check(!["archived", "closed"].includes(b.status), "archived");
-  check(b.driver === "codex" && b.provider === "codex" && ref?.driver === "codex" &&
+  const kind = sources.get(b.driver);
+  check(kind, "unsupported-agent");
+  check((b.provider === b.driver || b.provider === b.provider_instance_id) && ref?.driver === b.driver &&
+    (!entry.driver || entry.driver === b.driver) &&
     entry.appThreadId === thread.thread_id && entry.id === b.provider_thread_id &&
     (!entry.providerInstanceId || entry.providerInstanceId === b.provider_instance_id) &&
     ref.strength === "strong" && isId(ref.nativeId), "weak-binding");
-  check(candidates.filter(row =>
+  check(candidates.filter(row => row.driver === b.driver &&
     parseRecord(row.payload_json).nativeThreadRef?.nativeId === ref.nativeId).length === 1,
     "ambiguous-binding");
-  return { id: b.provider_thread_id, nativeId: ref.nativeId, instance: b.provider_instance_id,
+  return { id: b.provider_thread_id, nativeId: ref.nativeId, instance: b.provider_instance_id, kind, driver: b.driver,
     appThread: thread.thread_id, status: b.status };
 }
 
@@ -61,10 +67,10 @@ export function readT3Snapshot(home, threadId) {
       FROM ${prefix}threads WHERE thread_id=?`, threadId);
     const binding = resolveBinding(thread, all(`SELECT provider_thread_id, provider, driver,
       provider_instance_id, status, payload_json FROM ${prefix}provider_threads
-      WHERE thread_id=? AND driver='codex'`, threadId));
+      WHERE thread_id=?`, threadId));
     const owners = one(`SELECT count(*) AS n FROM ${prefix}provider_threads
-      WHERE driver='codex' AND json_extract(payload_json,'$.nativeThreadRef.nativeId')=?`,
-      binding.nativeId);
+      WHERE driver=? AND json_extract(payload_json,'$.nativeThreadRef.nativeId')=?`,
+      binding.driver, binding.nativeId);
     check(owners.n === 1, "ambiguous-binding");
     const runs = all(`SELECT run_id AS id, ordinal, status, provider_thread_id AS providerThread,
       json_extract(payload_json, '$.userMessageId') AS userId
@@ -73,6 +79,8 @@ export function readT3Snapshot(home, threadId) {
       json_extract(p.payload_json, '$.nativeTurnRef.nativeId') AS nativeId,
       json_extract(p.payload_json, '$.nativeThreadRef.nativeId') AS session,
       json_extract(p.payload_json, '$.nativeTurnRef.driver') AS driver,
+      json_extract(p.payload_json, '$.startedAt') AS startedAt,
+      json_extract(p.payload_json, '$.completedAt') AS completedAt,
       json_extract(p.payload_json, '$.promptDropped') AS dropped,
       json_extract(p.payload_json, '$.nativeTurnRef.strength') AS strength
       FROM ${prefix}provider_turns p LEFT JOIN ${prefix}run_attempts a
@@ -86,6 +94,8 @@ export function readT3Snapshot(home, threadId) {
     const items = all(`SELECT ordinal, run_id AS run, type, status,
       json_extract(payload_json, '$.messageId') AS messageId,
       json_extract(payload_json, '$.nativeItemRef.nativeId') AS nativeId,
+      json_extract(payload_json, '$.nativeItemRef.driver') AS driver,
+      json_extract(payload_json, '$.nativeItemRef.strength') AS strength,
       json_extract(payload_json, '$.text') AS text
       FROM ${prefix}turn_items WHERE thread_id=?
       AND type IN ('user_message','assistant_message','user_input_request','notification')

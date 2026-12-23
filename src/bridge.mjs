@@ -6,6 +6,7 @@ import { openSync, closeSync, writeFileSync, readFileSync, renameSync, unlinkSyn
 import { join } from "node:path";
 import { check, isId, safeCode, parseRecord } from "./errors.mjs";
 import { displayPayload } from "./report.mjs";
+import { authorizedPlan } from "./native-plan.mjs";
 
 const desktopOrigin = "t3code://app";
 const maxRequest = 8192;
@@ -92,16 +93,23 @@ export async function openBridge(audit, queue = null) {
         else queue.cancel(thread, digest);
         return send(res, 200, { thread, environment, pending: req.url === "/reserve" });
       }
-      if (req.url === "/offer") {
-        const prior = queue.pending(thread);
-        // 已确认的操作随时可以撤销，即使来源已归档、解除绑定或不再可读。
-        if (prior) {
-          const offer = { digest: prior.digest, turns: prior.turns, messages: prior.messages, pending: true };
-          let payload;
-          try { payload = displayPayload(audit.inspect(thread, environment)); }
-          catch (error) { payload = { segments: [], blockers: [safeCode(error)] }; }
-          return send(res, 200, { thread, environment, ...payload, offer });
+      const prior = queue?.pending(thread);
+      if (prior) {
+        // 只有重新核准的前缀可以标成待写入。即使来源已变，手动同步仍能撤销原安排。
+        const offer = { digest: prior.digest, turns: prior.turns, messages: prior.messages, pending: true };
+        let payload;
+        try {
+          const { result, plan } = audit.preview(thread, environment);
+          payload = displayPayload(result);
+          if (plan) payload.staged = authorizedPlan(plan, prior).turns;
+          else offer.hold = result.blockers[0] ?? "approval-changed";
+        } catch (error) {
+          offer.hold = safeCode(error);
+          payload = { segments: [], blockers: [offer.hold] };
         }
+        return send(res, 200, { thread, environment, ...payload, ...(req.url === "/offer" ? { offer } : {}) });
+      }
+      if (req.url === "/offer") {
         const { result, plan } = audit.preview(thread, environment);
         const offer = plan ? { digest: plan.digest, turns: plan.turns, messages: plan.rows.length, pending: false } : null;
         return send(res, 200, { thread, environment, ...displayPayload(result), offer });
@@ -115,7 +123,7 @@ export async function openBridge(audit, queue = null) {
   server.maxConnections = 12;
   server.listen({ host: "127.0.0.1", port: 0, exclusive: true });
   await once(server, "listening");
-  const config = { protocol: 1, environment: audit.environment, token, port: server.address().port,
+  const config = { protocol: 1, agents: ["codex", "claude", "gemini"], environment: audit.environment, token, port: server.address().port,
     ...(queue ? { nativeHistory: true } : {}) };
   return { config, close: () => new Promise(resolve => {
     server.close(resolve);

@@ -1,28 +1,45 @@
 import { createHash } from "node:crypto";
 import { check } from "./errors.mjs";
-import { replyText } from "./report.mjs";
+import { agentName, replyText } from "./report.mjs";
 
 // 与 T3 自己生成的消息、运行和提供方编号分开。即使两次输入相同，也用原生 ID 区分。
 export const importedPrefix = "tdcode:history:v1:";
 export const fingerprint = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+// 旧版 Codex 的消息编号与确认摘要必须逐字节保留。新来源按智能体与绑定分区，互不占用。
+function scope(binding) {
+  if (!binding.kind || binding.kind === "codex") return importedPrefix;
+  return importedPrefix + binding.kind + ":" +
+    fingerprint([binding.driver, binding.instance, binding.id, binding.nativeId]) + ":";
+}
+
 function entry(binding, turn, message) {
   const key = fingerprint([binding.appThread, binding.nativeId, turn.id, message.id]);
   const text = message.phase === "reply" ? replyText(message.text) : message.text;
   const attachments = message.attachments.length;
-  const note = attachments ? "〔" + attachments + " 个附件，原件请在 Codex 查看〕" : "";
+  const note = attachments ? "〔" + attachments + " 个附件，原件请在 " + agentName(binding.kind) + " 查看〕" : "";
   return {
-    id: importedPrefix + message.phase + ":" + key,
+    id: scope(binding) + message.phase + ":" + key,
     at: new Date(message.at).toISOString(), role: message.role, phase: message.phase,
     text: [text, note].filter(Boolean).join("\n\n"),
   };
 }
 
+// 客户端只保存最后一条预览的不可逆标记。前一批已经入库时，仍能识别下一批预览。
+export function previewMarker(binding, result) {
+  const turn = result.segments.at(-1)?.turns.at(-1);
+  const message = turn?.messages.at(-1);
+  return message ? entry(binding, turn, message).id.slice(-64) : undefined;
+}
+
 // 已固化的消息只由 T3 呈现。要求整轮的角色、正文、时间和列表位置都能独立核对。
 export function excludePersisted(t3, result) {
-  const stored = new Map(t3.messages.filter(m => m.id.startsWith(importedPrefix)).map(m => [m.id, m]));
+  const namespace = scope(t3.binding);
+  const own = id => id.startsWith(namespace) && (namespace !== importedPrefix ||
+    !/^(?:claude|gemini):/.test(id.slice(importedPrefix.length)));
+  const stored = new Map(t3.messages.filter(m => own(m.id)).map(m => [m.id, m]));
   const items = new Map(t3.items.filter(i => i.messageId).map(i => [i.messageId, i]));
-  const savedItems = [...items.keys()].filter(id => id.startsWith(importedPrefix));
+  const savedItems = [...items.keys()].filter(own);
   if (!stored.size && !savedItems.length) return result;
   const conflict = () => ({ ...result, segments: [], prefixOnly: false,
     blockers: [...new Set(["persisted-conflict", ...result.blockers])] });
@@ -32,6 +49,7 @@ export function excludePersisted(t3, result) {
   let saved = 0;
   for (const segment of result.segments) {
     let previous = items.get(segment.after)?.ordinal;
+    let afterPersisted;
     const next = segment.before === null ? Infinity : items.get(segment.before)?.ordinal;
     const turns = [];
     for (const turn of segment.turns) {
@@ -46,11 +64,13 @@ export function excludePersisted(t3, result) {
             item.type !== m.role + "_message" || item.status !== "completed" || item.run !== null ||
             item.text !== m.text || !(item.ordinal > previous && item.ordinal < next)) return conflict();
         previous = item.ordinal;
+        afterPersisted = m.id;
         stored.delete(m.id);
       }
       saved++;
     }
-    if (turns.length) segments.push({ ...segment, turns });
+    // 只给分页中的列表提供辅助锚点。离线写入和确认摘要仍使用原 T3 运行的末条消息。
+    if (turns.length) segments.push({ ...segment, ...(afterPersisted ? { afterPersisted } : {}), turns });
   }
   if (stored.size) return conflict();
   return { ...result, segments, persisted: saved };
@@ -85,6 +105,7 @@ export function nativePlan(t3, result) {
   }
   check(new Set(rows.map(m => m.id)).size === rows.length, "duplicate-id");
   const identity = [binding.appThread, binding.id, binding.nativeId];
+  if (binding.kind && binding.kind !== "codex") identity.push(binding.driver, binding.instance);
   return { thread: binding.appThread, turns: ends.length, ends, rows, identity,
     digest: fingerprint([identity, rows]) };
 }

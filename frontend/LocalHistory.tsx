@@ -1,7 +1,7 @@
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
 import type { LegendListRef } from "@legendapp/list/react";
 import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
-import { type M, msg, useGT } from "gt-react";
+import { type M, msg, useGT, useMessages } from "gt-react";
 import { createContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -12,6 +12,8 @@ import { toastManager } from "../ui/toast";
 import { resolveTimelineIsAtEnd, type MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type Phase = "input" | "reply" | "notice" | "question" | "progress" | "final";
+const sources = { codex: "Codex", claude: "Claude Code", gemini: "Gemini CLI" } as const;
+type Source = keyof typeof sources;
 type Entry = {
   id: string;
   at: string;
@@ -27,9 +29,10 @@ type Turn = {
   status: "completed" | "interrupted";
   messages: Entry[];
 };
-type Segment = { after: string; before: string | null; turns: Turn[] };
-type Offer = { turns: number; messages: number; digest: string; pending: boolean };
+type Segment = { after: string; afterPersisted?: string; before: string | null; turns: Turn[] };
+type Offer = { turns: number; messages: number; digest: string; pending: boolean; hold?: string };
 type Snapshot = {
+  kind?: Source;
   thread: string;
   environment: string;
   segments: Segment[];
@@ -37,6 +40,8 @@ type Snapshot = {
   prefixOnly?: boolean;
   offer?: Offer | null;
   persisted?: number;
+  staged?: number;
+  previewMarker?: string;
 };
 type Controls = {
   progress: boolean;
@@ -45,9 +50,11 @@ type Controls = {
   hide: () => void;
 };
 type Note = {
+  source: Source;
   phase: Phase;
   attachments: number;
   startOfGap: boolean;
+  staged: boolean;
   interruption: "resumed" | "stopped" | null;
   controls?: Controls;
 };
@@ -60,9 +67,16 @@ export function isLocalRecord(row: MessagesTimelineRow): row is HistoryRow {
   return row.kind === "message" && "localRecord" in row;
 }
 
-function recordRow(turn: Turn, visible: Entry[], index: number, startOfGap: boolean): HistoryRow {
+function recordRow(
+  turn: Turn,
+  visible: Entry[],
+  index: number,
+  startOfGap: boolean,
+  source: Source,
+  staged: boolean,
+): HistoryRow {
   const event = visible[index]!;
-  const id = MessageId.make("local-codex:" + turn.id + ":" + event.id);
+  const id = MessageId.make("local-" + source + ":" + turn.id + ":" + event.id);
   const footer = event.role === "assistant" && event.phase !== "progress";
   return {
     kind: "message",
@@ -85,9 +99,11 @@ function recordRow(turn: Turn, visible: Entry[], index: number, startOfGap: bool
     showAssistantCopyButton: footer,
     assistantCopyStreaming: false,
     localRecord: {
+      source,
       phase: event.phase,
       attachments: event.attachments,
       startOfGap,
+      staged,
       interruption:
         index === 0 && turn.status === "interrupted"
           ? turn.end === null
@@ -104,6 +120,8 @@ export function joinLocalRows(
   segments: Segment[],
   progress: boolean,
   controls?: Controls,
+  source: Source = "codex",
+  staged = 0,
 ): { rows: MessagesTimelineRow[]; missing: boolean; count: number } {
   if (!segments.length) return { rows, missing: false, count: 0 };
   const original = rows.filter((row) => !isLocalRecord(row));
@@ -115,12 +133,16 @@ export function joinLocalRows(
   const seen = new Set<string>();
   let missing = false;
   let count = 0;
+  let ordinal = 0;
   for (const segment of segments) {
-    const after = anchors.get(segment.after);
+    const after =
+      (segment.afterPersisted ? anchors.get(segment.afterPersisted) : undefined) ??
+      anchors.get(segment.after);
     const before = segment.before === null ? original.length : anchors.get(segment.before);
     // 分页尚未加载到两端的边界时不要猜位置。回到该页后再按真实编号插入。
     if (after === undefined || before === undefined || after >= before) {
       missing = true;
+      ordinal += segment.turns.length;
       continue;
     }
     const group = insertions.get(before) ?? [];
@@ -131,11 +153,13 @@ export function joinLocalRows(
         return true;
       });
       for (const index of visible.keys()) {
-        const row = recordRow(turn, visible, index, group.length === 0);
+        const atBoundary = group.length === 0 || (index === 0 && staged > 0 && ordinal === staged);
+        const row = recordRow(turn, visible, index, atBoundary, source, ordinal < staged);
         if (row.localRecord.startOfGap && controls) row.localRecord.controls = controls;
         group.push(row);
         count++;
       }
+      ordinal++;
     }
     insertions.set(before, group);
   }
@@ -152,10 +176,15 @@ const errorText: Record<string, string> = {
   active: msg("有一端正在生成，结束后再同步"),
   partial: msg("末条记录尚未写完，稍后再同步"),
   busy: msg("本地记录正忙，稍后再同步"),
+  unavailable: msg("暂时无法读取本机记录，请稍后再同步"),
   offline: msg("未连接到同步工具，请点桌面或开始菜单的 T3 快捷方式后重试"),
+  "old-service": msg("同步服务仍是旧版。等任务结束后完全退出 T3，再从桌面快捷方式打开"),
   "source-changed": msg("读取期间记录有变化，请再同步一次"),
   "no-thread": msg("未找到这条本机对话"),
-  "no-binding": msg("这条对话没有绑定本机 Codex 会话"),
+  "no-binding": msg("这条对话没有可核对的本机会话绑定"),
+  "unsupported-agent": msg("暂时仅支持 Codex、Claude Code 和 Gemini CLI"),
+  "no-claude-session": msg("没有找到绑定的 Claude Code 主会话，请检查本机记录"),
+  "no-gemini-session": msg("这条 ACP 对话没有匹配的本机 Gemini CLI 记录"),
   environment: msg("只能同步这台电脑上的对话"),
   "no-session": msg("没有找到绑定的 Codex 会话"),
   archived: msg("原生会话已归档"),
@@ -175,7 +204,8 @@ const errorText: Record<string, string> = {
   "missing-turn": msg("部分轮次缺少起止记录，已暂停合并"),
   "bad-record": msg("无法解析本地记录，已暂停合并"),
   "approval-changed": msg("确认期间对话已变化，请重新同步"),
-  "persisted-conflict": msg("已保存的历史与 Codex 记录有差异，已暂停导入"),
+  "approval-inflight": msg("上次写入状态待核对，已停止重试。请保留备份并核对原对话"),
+  "persisted-conflict": msg("已保存的历史与原始记录有差异，已暂停导入"),
   overlap: msg("部分轮次的起止记录无法对应，已暂停合并"),
   database: msg("本地数据库不可用或格式已变化"),
 };
@@ -184,7 +214,13 @@ type Result = { data: Snapshot; error?: never } | { data?: never; error: string 
 
 // 当前窗口短暂断线时保留同一对话先前显示的结果。绑定变化或内容冲突必须清空。
 function shouldReplace(result: Result) {
-  return !!result.data || !["offline", "busy", "source-changed"].includes(result.error);
+  const transient = ["offline", "busy", "source-changed", "unavailable", "old-service"];
+  if (!result.data) return !transient.includes(result.error);
+  return (
+    result.data.segments.length > 0 ||
+    !result.data.blockers.length ||
+    !result.data.blockers.every((code) => transient.includes(code))
+  );
 }
 
 async function localRequest(
@@ -232,6 +268,11 @@ async function localRequest(
     }),
   });
   const body = await res.json();
+  if (
+    !Array.isArray(cfg.agents) &&
+    (body.error === "no-binding" || body.blockers?.includes("replaced"))
+  )
+    return { error: "old-service" };
   if (!res.ok) {
     return { error: body.error ?? "database" };
   }
@@ -248,6 +289,16 @@ async function loadRecord(
   const body = await localRequest(ref, signal, manual);
   if (body.error) return { error: body.error };
   if (!Array.isArray(body.segments) || !Array.isArray(body.blockers)) return { error: "database" };
+  if (body.kind !== undefined && !Object.hasOwn(sources, body.kind)) return { error: "database" };
+  if (body.previewMarker !== undefined && !/^[0-9a-f]{64}$/.test(body.previewMarker))
+    return { error: "database" };
+  if (
+    body.staged !== undefined &&
+    (!Number.isSafeInteger(body.staged) ||
+      body.staged < 1 ||
+      body.staged > body.segments.reduce((n: number, s: Segment) => n + s.turns.length, 0))
+  )
+    return { error: "database" };
   if (
     body.offer &&
     (!manual ||
@@ -286,10 +337,11 @@ export function canSyncLocalHistory(ref: ScopedThreadRef) {
 }
 
 const keyOf = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
-const memoryOnly = new Set<string>();
+const memoryOnly = new Map<string, string>();
 const syncing = new Set<string>();
+const markerPattern = /^[0-9a-f]{64}$/;
 
-// 只记住这条对话是否启用了补充。没有可用的持久存储时仍可在当前窗口使用。
+// 只记开关或预览末条的摘要，不保存原生编号、正文或附件。
 async function preferenceKey(key: string) {
   try {
     const hash = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
@@ -302,26 +354,27 @@ async function preferenceKey(key: string) {
   }
 }
 
-function enabled(key: string, pref: string | null) {
+function preference(key: string, pref: string | null) {
+  if (memoryOnly.has(key)) return memoryOnly.get(key);
   try {
-    return memoryOnly.has(key) || (pref !== null && localStorage.getItem(pref) === "1");
+    return pref === null ? null : localStorage.getItem(pref);
   } catch {
-    return memoryOnly.has(key);
+    return null;
   }
 }
 
-function remember(key: string, pref: string | null, on: boolean) {
+function remember(key: string, pref: string | null, value: string | null) {
   memoryOnly.delete(key);
   if (pref !== null) {
     try {
-      if (on) localStorage.setItem(pref, "1");
+      if (value) localStorage.setItem(pref, value);
       else localStorage.removeItem(pref);
       return;
     } catch {
       /* 本机禁止存储时只保留窗口内的开关。 */
     }
   }
-  if (on) memoryOnly.add(key);
+  memoryOnly.set(key, value ?? "");
 }
 
 async function requestHistory(
@@ -331,35 +384,46 @@ async function requestHistory(
 ): Promise<Result> {
   const timeout = AbortSignal.timeout(15000);
   const combined = AbortSignal.any([signal, timeout]);
-  // T3 和后台入口可能刚刚同时启动。仅连接失败时短暂重试，不重试已核查的会话错误。
+  // 只读请求可短暂重试，兼容服务刚启动或文件暂时被占用。确认和撤销不走这条路径。
+  let last: Result = { error: "offline" };
   for (const delay of [0, 250, 750]) {
     if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
     if (combined.aborted) break;
     try {
       const result = await loadRecord(ref, combined, manual);
-      if (result.error !== "offline") return result;
+      if (
+        !result.error ||
+        !["offline", "unavailable", "busy", "source-changed"].includes(result.error)
+      )
+        return result;
+      last = result;
     } catch {
-      /* 连接暂时不可用。 */
+      last = { error: "offline" };
     }
   }
-  return { error: "offline" };
+  return last;
 }
 
 type View = {
   key: string;
   cancel: () => void;
   apply: (data: Snapshot | undefined) => boolean;
+  markStaged: (turns: number) => void;
 };
 const views = new Set<View>();
 
-async function confirmHistory(ref: ScopedThreadRef, offer: Offer, m: M) {
+async function confirmHistory(ref: ScopedThreadRef, offer: Offer, m: M, kind: Source = "codex") {
   const { turns, messages, pending } = offer;
+  const agent = sources[kind];
   const question = pending
-    ? m(msg`这条对话已有 ${{ turns }} 轮待写入 T3。要取消这次写入吗？`)
+    ? m(msg`要取消这次写入吗？已确认的 ${{ turns }} 轮将不再保存到 T3。两端已有记录都会保留。`)
     : m(
-        msg`将这 ${{ turns }} 轮共 ${{ messages }} 条记录永久保存到原 T3 对话吗？下次从桌面或开始菜单打开 T3 时，启动器会先备份再写入。已有访问权限的设备也能读取。附件仅保留提示，取消则只在本机预览。`,
+        msg`将 ${{ agent }} 的这 ${{ turns }} 轮共 ${{ messages }} 条记录永久保存到原 T3 对话吗？完全退出 T3，再从桌面快捷方式打开时，启动器会先备份再写入。已有访问权限的设备也能读取。附件仅保留提示，取消则只在本机预览。`,
       );
-  const confirmed = await readLocalApi()?.dialogs.confirm(question, { initialFocus: "cancel" });
+  const confirmed = await readLocalApi()?.dialogs.confirm(question, {
+    initialFocus: "cancel",
+    variant: pending ? "destructive" : "default",
+  });
   if (!confirmed) {
     toastManager.add({
       type: "info",
@@ -381,9 +445,36 @@ async function confirmHistory(ref: ScopedThreadRef, offer: Offer, m: M) {
     type: "success",
     title: pending
       ? m(msg("已取消写入，T3 原记录未改动"))
-      : m(msg`已确认 ${{ turns }} 轮，下次从快捷方式启动 T3 时写入`),
-    ...(!pending ? { description: m(msg("再次点击「同步会话」可取消本次写入")) } : {}),
+      : m(msg`已确认 ${{ turns }} 轮，完全退出再从桌面快捷方式打开时写入`),
+    ...(!pending ? { description: m(msg("再次点击「同步会话」可查看写入安排")) } : {}),
     timeout: 4800,
+  });
+  const key = keyOf(ref);
+  for (const view of views) if (view.key === key) view.markStaged(pending ? 0 : turns);
+}
+
+// 用户经常再次同步来检查进度。只有明确选择撤销才打开撤销对话框。
+function showPending(ref: ScopedThreadRef, offer: Offer, m: M) {
+  const { turns, messages, hold } = offer;
+  const id = toastManager.add({
+    type: hold ? "warning" : "info",
+    title: hold
+      ? m(msg`已确认的 ${{ turns }} 轮暂时无法复核`)
+      : m(msg`${{ turns }} 轮、${{ messages }} 条待写入 T3`),
+    description: hold
+      ? m(errorText[hold] ?? msg("请稍后再核对"))
+      : m(msg("完全退出 T3，再从桌面快捷方式打开时会先备份再写入。")),
+    timeout: 8000,
+    actionProps: {
+      children: m(msg("撤销安排")),
+      onClick: () => {
+        toastManager.close(id);
+        const key = keyOf(ref);
+        if (syncing.has(key)) return;
+        syncing.add(key);
+        void confirmHistory(ref, offer, m).finally(() => syncing.delete(key));
+      },
+    },
   });
 }
 
@@ -401,7 +492,15 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
     ]);
     let visible = false;
     let missing = false;
-    if (result.data) remember(key, pref, !!result.data.segments.length || !result.data.persisted);
+    const data = result.data;
+    if (data && (data.segments.length || !data.blockers.length)) {
+      const mode = data.segments.length
+        ? (data.previewMarker ?? (data.persisted ? "more" : "1"))
+        : data.persisted
+          ? null
+          : "1";
+      remember(key, pref, mode);
+    }
     for (const view of views) {
       if (view.key !== key) continue;
       visible = true;
@@ -416,8 +515,12 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
       return;
     }
     const count = result.data.segments.reduce((n, s) => n + s.turns.length, 0);
-    if (result.data.offer && (result.data.offer.pending || !result.data.blockers.length)) {
-      await confirmHistory(ref, result.data.offer, m);
+    if (result.data.offer?.pending) {
+      showPending(ref, result.data.offer, m);
+      return;
+    }
+    if (result.data.offer && !result.data.blockers.length) {
+      await confirmHistory(ref, result.data.offer, m, result.data.kind);
       return;
     }
     if (result.data.prefixOnly) {
@@ -437,7 +540,7 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
         ? m(msg`已核对 ${{ count }} 轮补充记录，打开该对话查看`)
         : missing
           ? m(msg("请向上滚动，加载早期消息后会显示补充记录"))
-          : m(msg`已同步 ${{ count }} 轮本机对话`);
+          : m(msg`仅在本机预览 ${{ count }} 轮，尚未写入 T3`);
     toastManager.add({ type: "success", title, timeout: 3000 });
   } finally {
     syncing.delete(key);
@@ -460,14 +563,32 @@ export function useLocalHistory(
   const [snapshot, setSnapshot] = useState<{ version: string; data: Snapshot } | null>(null);
   const [progress, setProgress] = useState(false);
   const pin = useRef<Snapshot | null>(null);
-  const native = rows.some(
-    (row) => row.kind === "message" && row.message.id.startsWith("tdcode:history:v1:"),
+  const m = useMessages();
+  const auto = rows.length > 0;
+  const hasSaved = useStableCallback((mark: string) =>
+    rows.some(
+      (row) =>
+        (row.kind === "message" || row.kind === "assistant-meta") &&
+        row.message.id.startsWith("tdcode:history:v1:") &&
+        (mark === "1" || row.message.id.endsWith(":" + mark)),
+    ),
   );
-  const auto = rows.length > 0 && !native;
+  const reportBlocked = useStableCallback((code: string) => {
+    if (!snapshot?.data.segments.length) return;
+    toastManager.add({
+      type: "warning",
+      title: m(errorText[code] ?? msg("补充记录暂时无法核对，原对话未改动")),
+    });
+  });
   if (snapshot && snapshot.version !== version) {
     setSnapshot(null);
     setProgress(false);
   }
+  const markStaged = useStableCallback((staged: number) => {
+    setSnapshot((prev) =>
+      prev?.version === version ? { version, data: { ...prev.data, staged } } : prev,
+    );
+  });
   const apply = useStableCallback((data: Snapshot | undefined) => {
     pin.current = null;
     if (!version || !data || data.thread !== thread || data.environment !== environment) {
@@ -483,7 +604,7 @@ export function useLocalHistory(
     )
       pin.current = data;
     setSnapshot({ version, data });
-    return joinLocalRows(rows, data.segments, false).missing;
+    return joinLocalRows(rows, data.segments, false, undefined, data.kind).missing;
   });
 
   // 只跟随到达末尾的新预览。向上翻阅、查找、引用跳转和重读同一轮均不抢位置。
@@ -506,24 +627,34 @@ export function useLocalHistory(
     const ref = { environmentId: environment, threadId: thread };
     let controller: AbortController | undefined;
     const cancel = () => controller?.abort();
-    const view: View = { key, apply, cancel };
+    const view: View = { key, apply, cancel, markStaged };
     views.add(view);
     const pref = preferenceKey(key);
     const reload = async () => {
-      // 已固化的对话由 T3 直接加载。以后从 Codex 回来再主动同步新增部分。
+      // 只在本次预览末条已入库时跳过读取。早期批次的原生行不应挡住后续预览。
       if (syncing.has(key) || !auto) return;
       cancel();
       const next = new AbortController();
       controller = next;
       const name = await pref;
-      if (next.signal.aborted || !enabled(key, name)) return;
+      if (next.signal.aborted) return;
+      const mark = preference(key, name);
+      if (!mark || (mark !== "1" && mark !== "more" && !markerPattern.test(mark))) return;
+      if (hasSaved(mark)) {
+        remember(key, name, null);
+        return;
+      }
       const result = await requestHistory(ref, next.signal);
-      if (!next.signal.aborted && shouldReplace(result)) apply(result.data);
+      if (next.signal.aborted || !shouldReplace(result)) return;
+      if (result.data?.persisted && !result.data.segments.length && !result.data.blockers.length)
+        remember(key, name, null);
+      if (!result.data) reportBlocked(result.error);
+      apply(result.data);
     };
     const changed = async (event: StorageEvent) => {
       if (event.key !== (await pref) || !views.has(view)) return;
       memoryOnly.delete(key);
-      if (event.newValue === "1") void reload();
+      if (event.newValue) void reload();
       else {
         cancel();
         apply(undefined);
@@ -538,40 +669,49 @@ export function useLocalHistory(
       window.removeEventListener("focus", reload);
       window.removeEventListener("storage", changed);
     };
-  }, [key, version, environment, thread, apply, auto]);
+  }, [key, version, environment, thread, apply, auto, hasSaved, reportBlocked, markStaged]);
 
   if (!snapshot || snapshot.version !== version) return rows;
   const segments = snapshot.data.segments;
   const progressCount = segments
     .flatMap((s) => s.turns)
     .reduce((n, turn) => n + turn.messages.filter((entry) => entry.phase === "progress").length, 0);
-  return joinLocalRows(rows, segments, progress, {
+  return joinLocalRows(
+    rows,
+    segments,
     progress,
-    progressCount,
-    toggle: () => setProgress((value) => !value),
-    hide: () => {
-      for (const view of views) {
-        if (view.key === key) {
-          view.cancel();
-          view.apply(undefined);
+    {
+      progress,
+      progressCount,
+      toggle: () => setProgress((value) => !value),
+      hide: () => {
+        for (const view of views) {
+          if (view.key === key) {
+            view.cancel();
+            view.apply(undefined);
+          }
         }
-      }
-      setProgress(false);
-      void preferenceKey(key).then((pref) => remember(key, pref, false));
+        setProgress(false);
+        void preferenceKey(key).then((pref) => remember(key, pref, null));
+      },
     },
-  }).rows;
+    snapshot.data.kind,
+    snapshot.data.staged,
+  ).rows;
 }
 
 // 每段补充只标明一次来源。正文、气泡、复制按钮和时间都由 T3 生成。
 export function LocalRecordNote({ note }: { note: Note }) {
   const gt = useGT();
   const { phase, attachments, startOfGap, interruption, controls } = note;
+  const agent = sources[note.source];
+  const state = note.staged ? gt`待写入` : gt`预览`;
   const label =
     interruption === "resumed"
-      ? gt`Codex 本地 · 中断后已继续`
+      ? gt`${{ agent }} 本地 · ${{ state }} · 中断后已继续`
       : interruption === "stopped"
-        ? gt`Codex 本地 · 已中断`
-        : gt`Codex 本地`;
+        ? gt`${{ agent }} 本地 · ${{ state }} · 已中断`
+        : gt`${{ agent }} 本地 · ${{ state }}`;
   return (
     <>
       {startOfGap || interruption ? (
@@ -612,8 +752,8 @@ export function LocalRecordNote({ note }: { note: Note }) {
                 if (action === "help")
                   toastManager.add({
                     type: "info",
-                    title: gt`在 T3 和 Codex 之间切换`,
-                    description: gt`等生成结束。在 T3 按 Ctrl+K 选择「重启智能体会话」，再去 Codex。返回前让 Codex 释放会话，右键原对话选「同步会话」。回退原对话可能移除后续记录。`,
+                    title: gt`在 T3 和 ${{ agent }} 之间切换`,
+                    description: gt`等生成结束。在 T3 按 Ctrl+K 选择「重启智能体会话」，再到 ${{ agent }} 恢复同一会话。返回前先结束外部会话，右键原对话选「同步会话」。回退原对话可能移除后续记录。`,
                     timeout: 10000,
                   });
               }}
@@ -636,7 +776,7 @@ export function LocalRecordNote({ note }: { note: Note }) {
       ) : null}
       {attachments > 0 ? (
         <p className="mb-1 pe-1 text-end text-xs text-muted-foreground" data-thread-find-ignore="">
-          {gt`${{ count: attachments }} 个附件请在 Codex 查看`}
+          {gt`${{ count: attachments }} 个附件请在 ${{ agent }} 查看`}
         </p>
       ) : null}
     </>

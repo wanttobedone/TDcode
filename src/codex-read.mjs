@@ -1,11 +1,10 @@
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { createLogReader } from "./read-log.mjs";
+export { sameFileVersion } from "./read-log.mjs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { check, isId, parseRecord } from "./errors.mjs";
 import { readSnapshot } from "./t3-read.mjs";
 
-const bytesPerRead = 512 * 1024;
-const maxLineBytes = 64 * 1024 * 1024;
-const decoder = new TextDecoder("utf-8", { fatal: true });
 const phases = new Map([
   ["request_user_input_async", "question"],
   ["send_message_to_user_async", "notice"],
@@ -145,92 +144,6 @@ function accept(record, state, nativeId) {
   }
 }
 
-function windowAt(fd, at, length) {
-  const block = Buffer.alloc(length);
-  let n = 0;
-  while (n < length) {
-    const count = readSync(fd, block, n, length - n, at + n);
-    check(count > 0, "source-changed");
-    n += count;
-  }
-  return block;
-}
-
-// 边界只推进到最后一个换行字节，包括 UTF-8 字符被截断时。失败则放弃本次内存缓存。
-function consume(fd, end, state, nativeId) {
-  const start = state.offset;
-  let pending = [], pendingBytes = 0;
-  for (let at = start; at < end;) {
-    const block = windowAt(fd, at, Math.min(end - at, bytesPerRead));
-    for (let i = 0; i < block.length;) {
-      const pos = block.indexOf(10, i);
-      const part = block.subarray(i, pos < 0 ? block.length : pos);
-      pendingBytes += part.length;
-      check(pendingBytes <= maxLineBytes, "oversized-line");
-      if (pos < 0) { pending.push(part); break; }
-      const line = pending.length ? Buffer.concat([...pending, part], pendingBytes) : part;
-      let value;
-      try { value = decoder.decode(line); } catch { check(false, "bad-record"); }
-      accept(parseRecord(value), state, nativeId);
-      state.offset = at + pos + 1;
-      pending = [];
-      pendingBytes = 0;
-      i = pos + 1;
-    }
-    at += block.length;
-  }
-  return end - start;
-}
-
-const signature = s => [s.dev, s.ino, s.birthtimeNs].join("/");
-const version = s => [signature(s), s.size, s.mtimeNs, s.ctimeNs].join("/");
-const tail = (fd, offset) => windowAt(fd, Math.max(0, offset - 4096), Math.min(offset, 4096));
-
 export function createReader() {
-  // 每个实例只持有一个文件的解析结果。读入异常后不能接着使用半更新的对象。
-  let cached;
-  return function readTurns(file, nativeId) {
-    const fd = openSync(file, "r");
-    try {
-      const before = fstatSync(fd, { bigint: true });
-      const size = Number(before.size);
-      check(before.isFile() && Number.isSafeInteger(size), "bad-path");
-      let state = cached;
-      let replaced = false;
-      if (state && state.path === file && state.nativeId === nativeId) {
-        if (signature(before) !== state.signature || size < state.size ||
-            (size === state.size && version(before) !== state.version) ||
-            !tail(fd, state.offset).equals(state.tail) ||
-            !windowAt(fd, 0, state.header.length).equals(state.header)) {
-          state = undefined;
-          replaced = true;
-        }
-      } else state = undefined;
-      state ??= initial();
-      if (replaced) state.anomalies.add("replaced");
-      const parsedBytes = consume(fd, size, state, nativeId);
-      check(state.lines > 0, "incomplete");
-      const after = fstatSync(fd, { bigint: true });
-      check(version(after) === version(before) &&
-        version(statSync(file, { bigint: true })) === version(after), "source-changed");
-      cached = Object.assign(state, {
-        path: file, nativeId, signature: signature(after), version: version(after),
-        size, tail: tail(fd, state.offset), header: windowAt(fd, 0, Math.min(state.offset, 4096)),
-      });
-      // 开放轮次会在下次读取时原地补齐。对外返回其独立快照，已关闭轮次不会再被追加。
-      const turns = state.turns.map(turn => turn.status === "open" ? structuredClone(turn) : turn);
-      return { nativeId, turns, warnings: [...state.anomalies],
-        bytes: size, offset: state.offset, lines: state.lines, parsedBytes, partial: size > state.offset,
-        version: state.version };
-    } catch (error) {
-      cached = undefined;
-      throw error;
-    } finally {
-      closeSync(fd);
-    }
-  };
-}
-
-export function sameFileVersion(file, expected) {
-  return version(statSync(file, { bigint: true })) === expected;
+  return createLogReader(initial, accept);
 }

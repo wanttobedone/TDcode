@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { marker, model, openCodex, setup } from "../test/session/local.mjs";
+import { formattedReply, marker, model, openCodex, setup } from "../test/session/local.mjs";
 import { openT3 } from "../test/session/t3.mjs";
 import { readT3Snapshot } from "../src/t3-read.mjs";
 import { createAudit } from "../src/audit.mjs";
@@ -13,12 +13,7 @@ import { summarize, displayPayload } from "../src/report.mjs";
 const s = await setup();
 const tags = Array.from({ length: 6 }, marker);
 // 第三方桌面新增的回复带格式。只核对随机标记会漏掉「源码全在、没有渲染」。
-const secondReply = [
-  "## " + tags[3], "", "**模拟检测** · `ready`", "",
-  "| 模块 | 状态 |", "| --- | --- |", "| 采集 | 正常 |", "",
-  "```text", "A   B", "└───┘", "```", "",
-  "```sh", "echo display-only", "```",
-].join("\n");
+const secondReply = formattedReply(tags[3]);
 const includes = (record, expected) => assert.deepEqual(tags.map(tag => JSON.stringify(record).includes(tag)),
   tags.map((_, i) => expected.includes(i)));
 const checkRequests = n => assert.deepEqual(s.requests.map(row => row.map(tag => tags.indexOf(tag))),

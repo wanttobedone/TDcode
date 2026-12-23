@@ -161,7 +161,7 @@ export function manageShortcuts(action, { project, app, paths }) {
         assert(!check[i].args, "快捷方式参数不为空");
         assert.equal(check[i].work, originals[i].work, "工作目录校验失败");
         assert.equal(check[i].icon.toLowerCase(), (app + ",0").toLowerCase(), "图标校验失败");
-        item.after = regular(staged[i]);
+        if (!item.current) item.after = regular(staged[i]);
       }
     } finally { for (const file of staged) unlinkSync(file); }
   }

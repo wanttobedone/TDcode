@@ -3,7 +3,7 @@ import { createAudit } from "./src/audit.mjs";
 import { nativeQueue } from "./src/native-queue.mjs";
 import { openBridge, publishConfig } from "./src/bridge.mjs";
 import { safeCode } from "./src/errors.mjs";
-import { verifyBuild, pinned, desktopTag } from "./src/release.mjs";
+import { verifyBuild, pinned, desktopTag, verifiedLauncherParent } from "./src/release.mjs";
 
 const folder = fileURLToPath(new URL("./dist", import.meta.url));
 const desktop = process.argv[2] === "--desktop";
@@ -15,7 +15,7 @@ try {
     console.warn("已安装 " + installed + "，本地前端基于 " + pinned.tag + "。请先切回内置前端并检查更新。");
   }
   const audit = createAudit();
-  const queue = desktop && process.env.TDCODE_LAUNCHER === "1"
+  const queue = desktop && (process.env.TDCODE_LAUNCHER === "1" || verifiedLauncherParent())
     ? nativeQueue(fileURLToPath(new URL("./.local/pending-imports", import.meta.url)), audit) : null;
   bridge = await openBridge(audit, queue);
   const cleanup = publishConfig(folder, bridge.config);

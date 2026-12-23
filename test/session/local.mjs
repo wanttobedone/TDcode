@@ -7,10 +7,17 @@ import { randomUUID } from "node:crypto";
 import { dirname, join, resolve, delimiter } from "node:path";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { temporary } from "../fixture.mjs";
 
 export const model = "gpt-6-luna";
 export const marker = () => "FIXTURE_" + randomUUID().replaceAll("-", "");
+export const formattedReply = tag => [
+  "## " + tag, "", "**模拟检测** · `ready`", "",
+  "| 模块 | 状态 |", "| --- | --- |", "| 采集 | 正常 |", "",
+  "```text", "A   B", "└───┘", "```", "",
+  "```sh", "echo display-only", "```",
+].join("\n");
 export const bin = name => execFileSync("where.exe", [name], { windowsHide: true, encoding: "utf8" }).trim().split(/\r?\n/)[0];
 export async function setup() {
   const codex = bin("codex.exe");
@@ -118,7 +125,17 @@ trust_level = "trusted"
     for (const child of children) await stop(child);
     mock.closeAllConnections();
     await new Promise(ok => mock.close(ok));
-    remove();
+    // Windows 输入法可能在隐藏窗口关闭后仍占用临时用户目录中的日志。
+    // 让系统自行释放句柄，只对本次创建的测试目录重试清理。
+    const limit = Date.now() + 240000;
+    while (existsSync(dir)) {
+      try { remove(); return; }
+      catch (error) {
+        if (process.platform !== "win32" || !["EPERM", "EBUSY", "ENOTEMPTY"].includes(error.code) ||
+          !existsSync(join(dir, "AppData", "LocalLow")) || Date.now() >= limit) throw error;
+        await delay(5000);
+      }
+    }
   }
   return { dir, homes: { t3Home, codexHome }, launch, codex, env, project, requests, results, replies, cleanup, opts };
 }
