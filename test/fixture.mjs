@@ -133,7 +133,7 @@ export function fixture(test, { extra = "", head = meta(), first = turn(1), wal 
         [1, "user", userId(n), user, "input_" + n], [2, "assistant", assistantId(n), answer, "msg_" + n],
       ]) {
         put("messages", messageId, role, run, 0, stamp(n, i), stamp(n, i), { text, createdBy: role }, null);
-        put("turn_items", 2 * ordinal + i, run, role + "_message", "completed",
+        put("turn_items", 1000000 * ordinal + i, run, role + "_message", "completed",
           { messageId, text, nativeItemRef: { nativeId: itemId } });
       }
       db.exec("COMMIT");

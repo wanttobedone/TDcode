@@ -21,10 +21,10 @@ const info = new Promise(resolve => process.once("message", resolve));
 const scrub = s => String(s).replace(/(https?:\/\/[^ \n"']+|[a-z0-9_-]{28,})/ig, "(hidden)").slice(0, 440);
 
 async function run() {
-  const { port, thread, tags, token, candidate, reply } = await info;
+  const { port, thread, tags, token, candidate, reply, persisted, testApproval } = await info;
   assert(/^\d+$/.test(port));
   assert(typeof thread === "string" && thread.length && !/[/#?\x00-\x1f]/.test(thread));
-  assert([4, 6].includes(tags.length) && tags.every(t => /^FIXTURE_[0-9a-f]{32}$/.test(t)));
+  assert((persisted ? [6, 8] : [4, 6]).includes(tags.length) && tags.every(t => /^FIXTURE_[0-9a-f]{32}$/.test(t)));
   assert(typeof reply === "string" && reply.includes(tags[3]));
   const { createAudit } = await import("../../src/audit.mjs");
   const { openBridge } = await import("../../src/bridge.mjs");
@@ -34,7 +34,9 @@ async function run() {
   const audit = createAudit({ t3Home: join(home, ".t3"), codexHome: join(home, ".codex") });
   const { environment } = audit;
   assert(/^[-a-z0-9]+$/.test(environment));
-  const bridge = await openBridge(audit);
+  const { nativeQueue } = await import("../../src/native-queue.mjs");
+  const queue = testApproval ? nativeQueue(join(home, "dialog-queue"), audit) : null;
+  const bridge = persisted ? null : await openBridge(audit, queue);
   const base = "127.0.0.1:" + port;
   const target = { id: "primary", label: "Fixture", httpBaseUrl: "http://" + base, wsBaseUrl: "ws://" + base };
   ipcMain.on("fixture-settings", e => { e.returnValue = { target, environment }; });
@@ -49,7 +51,8 @@ async function run() {
   session.defaultSession.setPermissionRequestHandler((_w, _p, callback) => callback(false));
   session.defaultSession.webRequest.onBeforeRequest((d, cb) => {
     const u = new URL(d.url);
-    if (d.url === "http://127.0.0.1:" + bridge.config.port + "/history") {
+    if (bridge && u.origin === "http://127.0.0.1:" + bridge.config.port &&
+        ["/history", "/offer", "/reserve", "/cancel"].includes(u.pathname)) {
       if (d.method === "POST") calls++;
       return cb({});
     }
@@ -63,7 +66,7 @@ async function run() {
     if (url.host !== "app" || !["HEAD", "GET"].includes(req.method)) return new Response(null, { status: 403 });
     const file = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
     const target = resolve(dir, file);
-    if (file === "local-history.json") return Response.json(bridge.config);
+    if (file === "local-history.json") return bridge ? Response.json(bridge.config) : new Response(null, {status:404});
     if (!target.startsWith(dir + sep) || !existsSync(target) || !realpathSync.native(target).startsWith(dir + sep))
       return new Response(null, { status: 404 });
     return new Response(req.method === "HEAD" ? null : readFileSync(target),
@@ -73,7 +76,33 @@ async function run() {
     webPreferences: { preload: join(__dirname, "desktop-preload.cjs"), contextIsolation: true, sandbox: true,
       nodeIntegration: false, backgroundThrottling: false } });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  const policy = await require("./production-headers.cjs")(win, bridge.config.port);
+  const policy = bridge ? await require("./production-headers.cjs")(win, bridge.config.port) : null;
+  async function respondToOffer(cancelling) {
+    const before = queue.list().length;
+    const result = await win.webContents.executeJavaScript(`(async cancel => {
+      const until = performance.now() + 5000;
+      while (performance.now() < until) {
+        const dialog = document.querySelector('[role="alertdialog"]');
+        if (dialog?.innerText.includes(cancel ? "取消这次写入" : "永久保存到原 T3 对话")) {
+          const buttons = [...dialog.querySelectorAll("button")];
+          if (buttons.length !== 2 || !dialog.innerText.includes("1") ||
+            (!cancel && !dialog.innerText.includes("先备份"))) return false;
+          buttons[1].click();
+          return true;
+        }
+        await new Promise(r=>setTimeout(r,30));
+      }
+      return false;
+    })(${JSON.stringify(cancelling)})`);
+    assert(result, "没有显示符合预期的保存/撤销确认框");
+    const end = Date.now() + 4000;
+    while (queue.list().length === before && Date.now() < end) await new Promise(r=>setTimeout(r,40));
+    assert.equal(queue.list().length, cancelling ? 0 : 1);
+    if (!cancelling) {
+      assert.equal(queue.pending(thread)?.messages, 2);
+      assert.equal(queue.pending(thread)?.turns, 1);
+    }
+  }
   let errors = 0;
   win.webContents.on("console-message", e => {
     if (e.level === "error" && errors++ < 6) console.log("测试客户端 " + scrub(e.message));
@@ -88,6 +117,35 @@ async function run() {
         const loaded = once(win.webContents, "did-finish-load");
         win.webContents.reloadIgnoringCache();
         await loaded;
+      }
+      if (persisted) {
+        const native = await win.webContents.executeJavaScript(`(async tags => {
+          const until = performance.now() + 15000;
+          const read = () => {
+            const raw = document.body.innerText;
+            const locations = tags.map(t => raw.indexOf(t));
+            const markdown = [...document.querySelectorAll(".chat-markdown")];
+            const last = markdown.find(el => el.textContent.includes(tags.at(-1)));
+            const end = last && [...last.querySelectorAll("p")].find(el => el.textContent.includes(tags.at(-1)));
+            const box = end?.getBoundingClientRect();
+            const composer = document.querySelector('[contenteditable="true"][role="textbox"]');
+            const bottom = composer?.getBoundingClientRect().top ?? innerHeight - 48;
+            const visible = box && box.top >= 0 && box.bottom <= bottom + 4;
+            const ordered = tags.length === 8 || locations.every((n,j) => n >= 0 && (!j || locations[j-1] < n));
+            const formatted = tags.length === 8 || markdown.some(el =>
+              el.querySelector("h2")?.textContent.includes(tags[3]) &&
+              el.querySelector("table tbody td")?.textContent === "采集");
+            return {visible:!!visible, ordered, formatted, lastTop:box?.top, bottom,
+              local:document.querySelectorAll("[data-local-role]").length};
+          };
+          while (!read().visible && performance.now() < until)
+            await new Promise(r => setTimeout(r, 60));
+          await new Promise(r => setTimeout(r, 600));
+          return read();
+        })(${JSON.stringify(tags)})`);
+        assert(native.visible && native.ordered && native.formatted && native.local === 0,
+          "固化后的原生列表或底部位置有误 " + JSON.stringify(native));
+        continue;
       }
       // 第二次由全新的 Electron 和读取服务进程打开同一条对话，不点菜单。
       if (!i && tags.length === 4) {
@@ -106,6 +164,7 @@ async function run() {
           return true;
         })(${JSON.stringify(thread)})`);
         assert(ready, "未找到目标会话的侧栏行");
+        if (testApproval) await respondToOffer(false);
       }
       const status = await win.webContents.executeJavaScript(`(async tags => {
         const root = document.body;
@@ -161,6 +220,10 @@ async function run() {
         const deadline = Date.now() + 5000;
         while (calls === before && Date.now() < deadline) await new Promise(r=>setTimeout(r,40));
         assert(calls > before, "标题菜单没有调用同步工具");
+        if (testApproval) {
+          await respondToOffer(true);
+          console.log("✓ 侧栏右键确认一次保存，标题菜单再次同步可撤销，实际数据库尚未写入");
+        }
         assert.equal(menus.length, 2);
         for (const items of menus) {
           const pos = items.findIndex(item => item.id === "regenerate-title");
@@ -187,15 +250,22 @@ async function run() {
       })()`);
       assert.deepEqual(copied, [tags[2], reply]);
     }
+    if (persisted) {
+      assert.equal(calls, 0);
+      assert.equal(menus.length, 0);
+      assert.equal(attempts.size, 0);
+      console.log("✓ 关闭同步服务，正式桌面重开和强制刷新后直接看到原生消息末行，无临时补充行");
+      return;
+    }
     assert(calls >= 2);
     session.defaultSession.flushStorageData();
     policy.verify();
     console.log("✓ 正式前端两次加载同一测试对话，" + tags.length + " 条消息按顺序可见，原生气泡、标题、表格、等宽代码和复制原文均通过");
     console.log("  外部网络已拦截，发起过外部访问的主机数 " + attempts.size);
   } finally {
-    policy.detach();
+    policy?.detach();
     win.destroy();
-    await bridge.close();
+    await bridge?.close();
   }
 }
 app.on("window-all-closed", () => {});

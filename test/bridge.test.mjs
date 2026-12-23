@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { writeFileSync, readFileSync, existsSync } from "node:fs";
 import { createAudit } from "../src/audit.mjs";
 import { openBridge, publishConfig } from "../src/bridge.mjs";
+import { nativeQueue } from "../src/native-queue.mjs";
+import { authorizedPlan } from "../src/native-plan.mjs";
 import { fixture, thread, environment, turn, temporary } from "./fixture.mjs";
 
-async function bridgeFixture(t, audit) {
-  const server = await openBridge(audit);
+async function bridgeFixture(t, audit, queue) {
+  const server = await openBridge(audit, queue);
   t.after(server.close);
   const { port, token } = server.config;
   const endpoint = "http://127.0.0.1:" + port + "/history";
@@ -18,6 +20,60 @@ async function bridgeFixture(t, audit) {
       body: ["OPTIONS", "GET"].includes(method) ? undefined : JSON.stringify(body) });
   return { query, endpoint, headers, config: server.config };
 }
+
+test("only a confirmed manual preview can reserve an exact prefix, without writing either database", async t => {
+  const f = fixture(t, { extra: turn(2, { rich: true }) });
+  const before = readFileSync(f.state);
+  const source = readFileSync(f.log);
+  const audit = createAudit(f.homes);
+  const directory = join(f.dir, "queue");
+  const queue = nativeQueue(directory, audit);
+  const { query, endpoint } = await bridgeFixture(t, audit, queue);
+  const input = { environment, thread };
+  const post = (route, data = input, headers = {}) => query(data, headers, "POST", endpoint.replace("history", route));
+  assert.equal((await (await query()).json()).offer, undefined);
+  assert.deepEqual(queue.list(), []);
+  const { offer, segments } = await (await post("offer")).json();
+  assert.deepEqual(segments, (await (await query()).json()).segments);
+  assert.equal(offer.turns, 1);
+  assert.equal(offer.pending, false);
+  const approved = { ...input, digest: offer.digest };
+  assert.equal((await post("reserve", approved, { authorization: "" })).status, 403);
+  assert.equal((await post("reserve", approved, { origin: "https://example.org" })).status, 403);
+  for (const bad of [input, { ...approved, path: "other" }, { ...approved, digest: "0".repeat(64) },
+    { ...approved, environment: "other" }, { ...approved, thread: "unrelated" }]) {
+    assert.equal((await post("reserve", bad)).status, 409);
+  }
+  assert.deepEqual(queue.list(), []);
+  assert.equal((await (await post("reserve", approved)).json()).pending, true);
+  assert.equal((await (await post("reserve", approved)).json()).pending, true);
+  const [ticket] = queue.list();
+  assert.equal(queue.list().length, 1);
+  assert.equal((await (await post("offer")).json()).offer.pending, true);
+  assert.doesNotMatch(JSON.stringify(ticket), /继续上次|第 2 轮|\.sqlite|\.jsonl/);
+  assert.deepEqual(readFileSync(f.state), before);
+  assert.deepEqual(readFileSync(f.log), source);
+  f.append(turn(3));
+  const plan = audit.plan(thread);
+  const subset = authorizedPlan(plan, ticket);
+  assert.equal(subset.turns, 1);
+  assert.equal(subset.rows.length, offer.messages);
+  assert.equal(subset.deferred.length, 2);
+  assert(!subset.rows.some(r => r.text.includes("第 3 轮")));
+  assert.throws(() => authorizedPlan({...plan, rows:plan.rows.toReversed()}, ticket), /approval-changed/);
+  assert.equal((await (await post("cancel", approved)).json()).pending, false);
+  assert.equal((await post("reserve", approved)).status, 409);
+  assert.deepEqual(queue.list(), []);
+  assert.deepEqual(readFileSync(f.state), before);
+});
+
+test("read-only launches do not expose any deferred import routes", async t => {
+  const f = fixture(t, { extra: turn(2) });
+  const { query, endpoint } = await bridgeFixture(t, createAudit(f.homes));
+  for (const path of ["offer", "reserve", "cancel", "apply", "restore"]) {
+    assert.equal((await query(undefined, {}, "POST", endpoint.replace("history", path))).status, 403);
+  }
+});
 
 test("explicit origins, token, route, method, environment and parameters are checked", async t => {
   const f = fixture(t, { extra: turn(2) });

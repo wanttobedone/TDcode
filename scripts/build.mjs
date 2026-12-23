@@ -76,9 +76,10 @@ function prepare() {
   copyFileSync(source, dest);
   writeFileSync(manifest, digest(dest));
   const full = process.argv.includes("--test-deps");
-  if (!existsSync(vp) || process.argv.includes("--install") || full) {
-    const packages = ["@t3tools/web...", "@t3tools/monorepo"];
-    if (full) packages.push("t3...", "@t3tools/marketing...", "@t3tools/desktop...", "@t3tools/oxlint-plugin-t3code...");
+  if (!existsSync(vp) || !existsSync(join(app, "apps", "server", "node_modules", "effect")) ||
+      process.argv.includes("--install") || full) {
+    const packages = ["@t3tools/web...", "@t3tools/monorepo", "t3..."];
+    if (full) packages.push("@t3tools/marketing...", "@t3tools/desktop...", "@t3tools/oxlint-plugin-t3code...");
     execute(pnpm, [...packages.flatMap(p => ["--filter", p]),
       "install", "--frozen-lockfile", "--ignore-scripts", "--reporter=append-only"], app);
   }

@@ -1,0 +1,128 @@
+import { DatabaseSync } from "node:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { basename, dirname, join, resolve } from "node:path";
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync,
+  realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { check, parseRecord, safeCode } from "./errors.mjs";
+import { createAudit } from "./audit.mjs";
+import { readEnvironment, readT3Snapshot } from "./t3-read.mjs";
+import { authorizedPlan } from "./native-plan.mjs";
+import { nativeQueue } from "./native-queue.mjs";
+import { loadHistoryWriter } from "./native-store.mjs";
+import { databaseOf, newFolder, privateFolder, sequenceOf, snapshotHome, verifyDatabase,
+  verifyImport } from "./native-backup.mjs";
+
+// v0.1.17 的 serverOwnership.ts 用这个独立的 SQLite 文件协调服务归属。
+// 不创建、不删除锁文件，也不因进程名相似而停止任何服务。
+export async function withOwner(home, work) {
+  const file = databaseOf(home);
+  const lock = join(dirname(file), "server-owner.sqlite");
+  for (const path of [file, lock]) {
+    check(lstatSync(path).isFile() && realpathSync.native(path) === resolve(path) &&
+      lstatSync(path).nlink === 1, "bad-path");
+  }
+  const stamp = path => {
+    const s = lstatSync(path, { bigint: true });
+    return [s.dev, s.ino, s.birthtimeNs].join("/");
+  };
+  const identity = [stamp(file), stamp(lock)];
+  const db = new DatabaseSync(lock, { timeout: 250, allowExtension: false });
+  try {
+    try { db.exec("BEGIN EXCLUSIVE"); }
+    catch (err) {
+      if ([5, 6].includes(err?.errcode)) check(false, "server-running");
+      throw err;
+    }
+    const owned = () => stamp(file) === identity[0] && stamp(lock) === identity[1] &&
+      !existsSync(join(dirname(file), "server-runtime.json"));
+    check(owned(), "server-running");
+    return await work({ file, owned });
+  } finally { db.close(); }
+}
+
+function fileDigest(file) {
+  const h = createHash("sha256");
+  const data = Buffer.allocUnsafe(1024 * 1024);
+  const fd = openSync(file, "r");
+  try {
+    let n;
+    while ((n = readSync(fd, data)) > 0) h.update(data.subarray(0, n));
+    return h.digest("hex");
+  } finally { closeSync(fd); }
+}
+
+const noJournal = file => ["-wal", "-journal"].every(suffix =>
+  !existsSync(file + suffix) || lstatSync(file + suffix).size === 0);
+const save = (file, data) => writeFileSync(file, JSON.stringify(data), { mode: 0o600, flag: "wx", flush: true });
+
+export async function applyPending({ homes, directory, backups, writer }) {
+  const audit = createAudit(homes);
+  const queue = nativeQueue(directory, audit);
+  const tickets = queue.list();
+  if (!tickets.length) return [];
+  const write = writer ?? await loadHistoryWriter();
+  return withOwner(homes.t3Home, async ({ file, owned }) => {
+    const results = [];
+    for (const ticket of tickets) {
+      let folder;
+      let committed = false;
+      try {
+        const { thread, digest } = ticket;
+        const plan = authorizedPlan(audit.plan(thread, ticket.environment), ticket);
+        const before = readT3Snapshot(homes.t3Home, thread);
+        folder = newFolder(backups);
+        const sequence = await snapshotHome(homes.t3Home, folder);
+        const archived = databaseOf(folder);
+        const captured = createAudit({ ...homes, t3Home: folder });
+        authorizedPlan(captured.plan(thread, ticket.environment), ticket);
+        const backupHash = fileDigest(archived);
+        save(join(folder, "before.json"), { ...ticket, sequence, backupHash });
+        check(sequenceOf(file) === sequence && owned() && plan.sameSource(), "source-changed");
+        // 一次性授权在提交前消耗。进程异常退出也不会在下次启动重复执行。
+        queue.cancel(thread, digest);
+        const stats = await write(file, { ...plan, sameSource: () => owned() && plan.sameSource() }, sequence);
+        committed = true;
+        const summary = verifyImport(homes, before, plan, stats);
+        check(verifyDatabase(file) === stats.sequence, "integrity");
+        const afterHash = noJournal(file) ? fileDigest(file) : null;
+        const receipt = { ...summary, sequence: stats.sequence, afterHash };
+        save(join(folder, "applied.json"), receipt);
+        results.push({ ...summary, backup: basename(folder) });
+      } catch (error) {
+        // 事务完成后绝不盲目重试或用整库覆盖新记录。
+        const code = committed ? "verify-after-commit" : safeCode(error);
+        if (folder) save(join(folder, "error.json"), { code, committed });
+        if (committed) check(false, code);
+        throw error;
+      }
+    }
+    return results;
+  });
+}
+
+// 只可在离线、原环境、完整备份、导入后数据库逐字节未变且无 WAL 时撤回。
+// 一旦后续会话已有变化，保留备份供单独恢复，绝不用旧库覆盖。
+export async function restoreImport({ homes, backups, name }) {
+  check(/^snapshot-[a-zA-Z0-9_-]{6}$/.test(name), "invalid-backup");
+  const folder = join(privateFolder(backups), name);
+  check(lstatSync(folder).isDirectory() && realpathSync.native(folder) === folder, "invalid-backup");
+  const read = filename => parseRecord(readFileSync(join(folder, filename), "utf8"));
+  const before = read("before.json");
+  const after = read("applied.json");
+  const source = databaseOf(folder);
+  check(before.environment === readEnvironment(homes.t3Home) &&
+    readEnvironment(folder) === before.environment && noJournal(source) &&
+    lstatSync(source).isFile() && realpathSync.native(source) === source &&
+    fileDigest(source) === before.backupHash && verifyDatabase(source) === before.sequence, "invalid-backup");
+  return withOwner(homes.t3Home, async ({ file, owned }) => {
+    check(after.afterHash && noJournal(file) && sequenceOf(file) === after.sequence, "newer-data");
+    const temp = join(dirname(file), "tdcode-restore-" + randomUUID() + ".tmp");
+    try {
+      copyFileSync(source, temp, constants.COPYFILE_EXCL);
+      check(fileDigest(temp) === before.backupHash, "invalid-backup");
+      check(owned() && noJournal(file) && fileDigest(file) === after.afterHash, "newer-data");
+      renameSync(temp, file);
+      check(verifyDatabase(file) === before.sequence, "integrity");
+    } finally { if (existsSync(temp)) unlinkSync(temp); }
+  });
+}

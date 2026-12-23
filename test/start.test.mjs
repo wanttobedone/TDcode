@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { manageShortcuts, windows } from "../scripts/shortcuts.mjs";
@@ -87,6 +87,16 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
   const opts = { cwd:f.cwd, env:f.opts.env, windowsHide:true, stdio:"ignore" };
   assert.equal(spawnSync(entry, ["--attach"], {...opts,timeout:3000}).status, 4);
   assert(!existsSync(runtime) && !existsSync(opened));
+  const pending = join(f.cwd, ".local", "pending-imports");
+  mkdirSync(pending);
+  writeFileSync(join(pending,"test.json"), "{}");
+  writeFileSync(join(f.cwd,"scripts","import-on-start.mjs"), `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    const dir = process.env.LOCALAPPDATA;
+    writeFileSync(join(dir,"beforeOpen"), String(!existsSync(join(dir,"opened")) &&
+      process.argv[2]==="--pending" && process.env.TDCODE_LAUNCHER==="1"));
+  `);
   const launcher = spawn(entry, [], opts);
   let pid;
   try {
@@ -94,6 +104,8 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
     const cfg = JSON.parse(readFileSync(runtime,"utf8"));
     pid = cfg.pid;
     assert.equal(cfg.environment, environment);
+    assert.equal(cfg.nativeHistory, true);
+    assert.equal(readFileSync(join(f.dir,"beforeOpen"),"utf8"), "true");
     assert.equal(windows("(Get-Process -Id $env:TD_TEST_PID).MainWindowHandle.ToInt64()", {TD_TEST_PID:String(pid)}), "0");
     const response = await fetch("http://127.0.0.1:" + cfg.port + "/history", {
       method:"POST", headers:{origin:"t3code://app", "content-type":"application/json",
@@ -103,6 +115,7 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
     assert.equal(spawnSync(entry, [], {...opts,timeout:3000}).status, 0);
     assert.equal(JSON.parse(readFileSync(runtime,"utf8")).pid, pid);
     assert.equal(readFileSync(opened,"utf8"), "1", "重新点击不应重复打开桌面窗口");
+    assert.equal(readFileSync(join(f.dir,"beforeOpen"),"utf8"), "true", "正在运行时不应再次处理导入");
   } finally {
     writeFileSync(join(f.dir, "end"), "1");
     await until(() => launcher.exitCode !== null, "桌面端结束后启动器未退出");
@@ -113,6 +126,14 @@ test("Windows shortcuts preserve original bytes, launch one hidden reader and cl
   assert.equal(manageShortcuts("restore", config).changed, 2);
   assert.deepEqual(status().map(link => link.hash), first);
   const original = join(installation.backup,"Programs.lnk");
+  const program = join(config.paths.Programs, "T3 Code (Beta).lnk");
+  const rebuilt = Buffer.concat([readFileSync(original), Buffer.alloc(4)]);
+  writeFileSync(program, rebuilt);
+  assert.equal(manageShortcuts("install", config).changed, 2);
+  const snapshots = join(f.cwd, ".local", "shortcuts-before");
+  assert(readdirSync(snapshots).some(dir => readFileSync(join(snapshots,dir,"Programs.lnk")).equals(rebuilt)));
+  assert.equal(manageShortcuts("restore", config).changed, 2);
+  assert.deepEqual(status().map(link => link.hash), first);
   writeFileSync(original, Buffer.concat([readFileSync(original), Buffer.of(0)]));
   assert.throws(() => manageShortcuts("install", config), /备份/);
   assert.deepEqual(status().map(link => link.hash), first);

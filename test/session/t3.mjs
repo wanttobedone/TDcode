@@ -115,7 +115,7 @@ export async function openT3(s) {
       await delay(40);
     }
   }
-  async function render(thread, tags) {
+  async function render(thread, tags, persisted = false) {
     assert.equal(home, join(s.dir, ".t3"));
     assert(s.dir.startsWith(join(root, ".tmp", "fixture-")));
     const { token } = await command("auth", "session", "issue", "--ttl", "2m", "--label", "Temporary display");
@@ -127,7 +127,8 @@ export async function openT3(s) {
     window.stderr.pipe(process.stderr, { end: false });
     const timer = setTimeout(() => window.kill(), 60000);
     try {
-      window.send({ token, thread, tags, port, reply: s.replies.get(tags[2]),
+      window.send({ token, thread, tags, port, reply: s.replies.get(tags[2]), persisted,
+        testApproval: process.argv.includes("--persist") && !persisted && tags.length === 4,
         candidate: process.argv.includes("--candidate") });
       const [code] = await once(window, "close");
       assert.equal(code, 0, "正式前端隔离验收失败");

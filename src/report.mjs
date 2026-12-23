@@ -15,6 +15,7 @@ export function summarize(result) {
   return {
     state: result.blockers.length ? "hold" : all.length ? "preview" : "no-new-turns",
     ...(result.prefixOnly ? { prefixOnly: true } : {}),
+    ...(result.persisted ? { persisted: result.persisted } : {}),
     blockers: result.blockers,
     common: last && { idTail: last8(last.id), role: last.role, at: last.at, characters: last.characters },
     t3: result.t3, source: result.source, review: result.review,
@@ -41,6 +42,7 @@ export function renderPreview(result) {
     `T3 消息 ${r.t3.allMessages}，当前 Codex 绑定 ${r.t3.inBinding}。原生会话 ${r.source.turns} 轮。`,
     r.common ? `最后共同消息  ${dateTime(r.common.at)}  …${r.common.idTail}  ${r.common.characters} 字符`
       : "尚未定位共同消息",
+    ...(r.persisted ? [`已保存在原 T3 对话中  ${r.persisted} 轮`] : []),
     `待比对补充记录  ${r.total.turns} 轮 / ${r.total.messages} 个消息条目`,
     ...r.turns.map(t => {
       const ending = t.end === null ? "中断后已继续，结束时间未记录"
@@ -55,7 +57,7 @@ export function renderPreview(result) {
   return lines.join("\n");
 }
 
-function replyText(text) {
+export function replyText(text) {
   try {
     const list = JSON.parse(text.trim().replace(/^<send_user_message_question_reply[^>]*>/, "")
       .replace(/<\/send_user_message_question_reply>$/, ""));
@@ -71,6 +73,7 @@ function replyText(text) {
 export function displayPayload(result) {
   check(Array.isArray(result.blockers), "bad-record");
   const payload = { blockers: result.blockers, segments: [], review: result.review };
+  if (result.persisted) payload.persisted = result.persisted;
   if (result.blockers.length && !result.prefixOnly) return payload;
   if (result.prefixOnly) payload.prefixOnly = true;
   payload.segments = result.segments.map(s => ({

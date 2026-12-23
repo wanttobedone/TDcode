@@ -204,7 +204,7 @@ index f496f184..90f22008 100644
    pendingApprovals = EMPTY_PENDING_APPROVALS,
    heldApprovalRequestIds,
    respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
-@@ -794,7 +802,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -794,7 +802,15 @@ const ConversationTimeline = memo(function ConversationTimeline({
      toolCallVisibility,
      revealedMessageId,
    });
@@ -215,6 +215,8 @@ index f496f184..90f22008 100644
 +    stableRows,
 +    isWorking || isCompacting || isRevertingCheckpoint,
 +    latestRun?.runId ?? null,
++    listRef,
++    liveFollowEnabled && !openAtLastUserMessage && !findActive && citationRequest === null,
 +  );
    // A long turn can page its user message out; that thread opens at the end like any other.
    const anchorLastUserMessage =

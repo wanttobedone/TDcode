@@ -1,14 +1,15 @@
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
+import type { LegendListRef } from "@legendapp/list/react";
 import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
 import { type M, msg, useGT } from "gt-react";
-import { createContext, useEffect, useState } from "react";
+import { createContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { readLocalApi } from "../../localApi";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom, readHostEnvironmentId } from "../../state/primaryEnvironment";
 import { toastManager } from "../ui/toast";
-import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
+import { resolveTimelineIsAtEnd, type MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type Phase = "input" | "reply" | "notice" | "question" | "progress" | "final";
 type Entry = {
@@ -27,12 +28,15 @@ type Turn = {
   messages: Entry[];
 };
 type Segment = { after: string; before: string | null; turns: Turn[] };
+type Offer = { turns: number; messages: number; digest: string; pending: boolean };
 type Snapshot = {
   thread: string;
   environment: string;
   segments: Segment[];
   blockers: string[];
   prefixOnly?: boolean;
+  offer?: Offer | null;
+  persisted?: number;
 };
 type Controls = {
   progress: boolean;
@@ -170,6 +174,8 @@ const errorText: Record<string, string> = {
   incomplete: msg("会话历史不完整，已暂停合并"),
   "missing-turn": msg("部分轮次缺少起止记录，已暂停合并"),
   "bad-record": msg("无法解析本地记录，已暂停合并"),
+  "approval-changed": msg("确认期间对话已变化，请重新同步"),
+  "persisted-conflict": msg("已保存的历史与 Codex 记录有差异，已暂停导入"),
   overlap: msg("部分轮次的起止记录无法对应，已暂停合并"),
   database: msg("本地数据库不可用或格式已变化"),
 };
@@ -181,7 +187,12 @@ function shouldReplace(result: Result) {
   return !!result.data || !["offline", "busy", "source-changed"].includes(result.error);
 }
 
-async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Result> {
+async function localRequest(
+  ref: ScopedThreadRef,
+  signal: AbortSignal,
+  manual: boolean,
+  decision?: Offer,
+) {
   const conf = await fetch("/local-history.json", {
     signal,
     cache: "no-store",
@@ -199,7 +210,14 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Re
     !/^[0-9a-f]{64}$/.test(cfg.token)
   )
     return { error: "offline" };
-  const res = await fetch("http://127.0.0.1:" + cfg.port + "/history", {
+  const route = decision
+    ? decision.pending
+      ? "/cancel"
+      : "/reserve"
+    : manual && cfg.nativeHistory === true
+      ? "/offer"
+      : "/history";
+  const res = await fetch("http://127.0.0.1:" + cfg.port + route, {
     method: "POST",
     cache: "no-store",
     credentials: "omit",
@@ -207,17 +225,38 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Re
     signal,
     referrerPolicy: "no-referrer",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.token },
-    body: JSON.stringify({ environment: ref.environmentId, thread: ref.threadId }),
+    body: JSON.stringify({
+      environment: ref.environmentId,
+      thread: ref.threadId,
+      ...(decision ? { digest: decision.digest } : {}),
+    }),
   });
   const body = await res.json();
   if (!res.ok) {
     return { error: body.error ?? "database" };
   }
+  if (body.environment !== ref.environmentId || body.thread !== ref.threadId)
+    return { error: "database" };
+  return body;
+}
+
+async function loadRecord(
+  ref: ScopedThreadRef,
+  signal: AbortSignal,
+  manual: boolean,
+): Promise<Result> {
+  const body = await localRequest(ref, signal, manual);
+  if (body.error) return { error: body.error };
+  if (!Array.isArray(body.segments) || !Array.isArray(body.blockers)) return { error: "database" };
   if (
-    body.environment !== ref.environmentId ||
-    body.thread !== ref.threadId ||
-    !Array.isArray(body.segments) ||
-    !Array.isArray(body.blockers)
+    body.offer &&
+    (!manual ||
+      !Number.isSafeInteger(body.offer.turns) ||
+      body.offer.turns < 1 ||
+      !Number.isSafeInteger(body.offer.messages) ||
+      body.offer.messages < body.offer.turns ||
+      typeof body.offer.pending !== "boolean" ||
+      !/^[0-9a-f]{64}$/.test(body.offer.digest))
   )
     return { error: "database" };
   if (
@@ -230,6 +269,7 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Re
       )
     )
   ) {
+    if (body.offer?.pending) return { data: { ...body, segments: [] } };
     return { error: body.blockers[0] };
   }
   return { data: body as Snapshot };
@@ -284,7 +324,11 @@ function remember(key: string, pref: string | null, on: boolean) {
   if (on) memoryOnly.add(key);
 }
 
-async function requestHistory(ref: ScopedThreadRef, signal: AbortSignal): Promise<Result> {
+async function requestHistory(
+  ref: ScopedThreadRef,
+  signal: AbortSignal,
+  manual = false,
+): Promise<Result> {
   const timeout = AbortSignal.timeout(15000);
   const combined = AbortSignal.any([signal, timeout]);
   // T3 和后台入口可能刚刚同时启动。仅连接失败时短暂重试，不重试已核查的会话错误。
@@ -292,7 +336,7 @@ async function requestHistory(ref: ScopedThreadRef, signal: AbortSignal): Promis
     if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
     if (combined.aborted) break;
     try {
-      const result = await loadRecord(ref, combined);
+      const result = await loadRecord(ref, combined, manual);
       if (result.error !== "offline") return result;
     } catch {
       /* 连接暂时不可用。 */
@@ -308,6 +352,41 @@ type View = {
 };
 const views = new Set<View>();
 
+async function confirmHistory(ref: ScopedThreadRef, offer: Offer, m: M) {
+  const { turns, messages, pending } = offer;
+  const question = pending
+    ? m(msg`这条对话已有 ${{ turns }} 轮待写入 T3。要取消这次写入吗？`)
+    : m(
+        msg`将这 ${{ turns }} 轮共 ${{ messages }} 条记录永久保存到原 T3 对话吗？下次从桌面或开始菜单打开 T3 时，启动器会先备份再写入。已有访问权限的设备也能读取。附件仅保留提示，取消则只在本机预览。`,
+      );
+  const confirmed = await readLocalApi()?.dialogs.confirm(question, { initialFocus: "cancel" });
+  if (!confirmed) {
+    toastManager.add({
+      type: "info",
+      title: pending ? m(msg("已保留原写入安排")) : m(msg("仅在本机预览，未安排写入")),
+    });
+    return;
+  }
+  const response = await localRequest(ref, AbortSignal.timeout(15000), true, offer).catch(() => ({
+    error: "offline",
+  }));
+  if (response.error || response.pending !== !pending) {
+    toastManager.add({
+      type: "warning",
+      title: m(errorText[response.error] ?? msg("操作未确认，请重新查看同步状态")),
+    });
+    return;
+  }
+  toastManager.add({
+    type: "success",
+    title: pending
+      ? m(msg("已取消写入，T3 原记录未改动"))
+      : m(msg`已确认 ${{ turns }} 轮，下次从快捷方式启动 T3 时写入`),
+    ...(!pending ? { description: m(msg("再次点击「同步会话」可取消本次写入")) } : {}),
+    timeout: 4800,
+  });
+}
+
 // 菜单可能属于另一条未打开的对话。只通知完全匹配的列表，未打开时不缓存正文。
 export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
   if (!canSyncLocalHistory(ref)) return;
@@ -317,12 +396,12 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
   try {
     for (const view of views) if (view.key === key) view.cancel();
     const [result, pref] = await Promise.all([
-      requestHistory(ref, new AbortController().signal),
+      requestHistory(ref, new AbortController().signal, true),
       preferenceKey(key),
     ]);
     let visible = false;
     let missing = false;
-    if (result.data) remember(key, pref, true);
+    if (result.data) remember(key, pref, !!result.data.segments.length || !result.data.persisted);
     for (const view of views) {
       if (view.key !== key) continue;
       visible = true;
@@ -337,6 +416,10 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
       return;
     }
     const count = result.data.segments.reduce((n, s) => n + s.turns.length, 0);
+    if (result.data.offer && (result.data.offer.pending || !result.data.blockers.length)) {
+      await confirmHistory(ref, result.data.offer, m);
+      return;
+    }
     if (result.data.prefixOnly) {
       toastManager.add({
         type: "warning",
@@ -347,7 +430,9 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
       return;
     }
     const title = !count
-      ? m(msg("未发现需要补充的整轮对话"))
+      ? result.data.persisted
+        ? m(msg("已保存在 T3 中，没有新的记录"))
+        : m(msg("未发现需要补充的整轮对话"))
       : !visible
         ? m(msg`已核对 ${{ count }} 轮补充记录，打开该对话查看`)
         : missing
@@ -364,6 +449,8 @@ export function useLocalHistory(
   rows: MessagesTimelineRow[],
   busy: boolean,
   runId: string | null,
+  listRef: RefObject<LegendListRef | null>,
+  follow: boolean,
 ) {
   const local = source && canSyncLocalHistory(source) ? source : null;
   const environment = local?.environmentId;
@@ -372,18 +459,46 @@ export function useLocalHistory(
   const version = key && !busy ? JSON.stringify([key, runId]) : "";
   const [snapshot, setSnapshot] = useState<{ version: string; data: Snapshot } | null>(null);
   const [progress, setProgress] = useState(false);
+  const pin = useRef<Snapshot | null>(null);
+  const native = rows.some(
+    (row) => row.kind === "message" && row.message.id.startsWith("tdcode:history:v1:"),
+  );
+  const auto = rows.length > 0 && !native;
   if (snapshot && snapshot.version !== version) {
     setSnapshot(null);
     setProgress(false);
   }
   const apply = useStableCallback((data: Snapshot | undefined) => {
+    pin.current = null;
     if (!version || !data || data.thread !== thread || data.environment !== environment) {
       setSnapshot(null);
       return false;
     }
+    const last = data.segments.at(-1);
+    if (
+      follow &&
+      last?.before === null &&
+      last.turns.at(-1)?.id !== snapshot?.data.segments.at(-1)?.turns.at(-1)?.id &&
+      resolveTimelineIsAtEnd(listRef.current?.getState())
+    )
+      pin.current = data;
     setSnapshot({ version, data });
     return joinLocalRows(rows, data.segments, false).missing;
   });
+
+  // 只跟随到达末尾的新预览。向上翻阅、查找、引用跳转和重读同一轮均不抢位置。
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- LegendList can scroll to the appended row only after React has committed its new data.
+  useLayoutEffect(() => {
+    if (!snapshot || snapshot.data !== pin.current || !follow) return;
+    const list = listRef.current;
+    if (!list) return;
+    const frame = requestAnimationFrame(() => {
+      if (list !== listRef.current || pin.current !== snapshot.data) return;
+      pin.current = null;
+      void list.scrollToEnd({ animated: false });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [follow, listRef, snapshot]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The desktop reader is external to T3's socket. Only an opted-in thread may refresh on focus.
   useEffect(() => {
@@ -395,7 +510,8 @@ export function useLocalHistory(
     views.add(view);
     const pref = preferenceKey(key);
     const reload = async () => {
-      if (syncing.has(key)) return;
+      // 已固化的对话由 T3 直接加载。以后从 Codex 回来再主动同步新增部分。
+      if (syncing.has(key) || !auto) return;
       cancel();
       const next = new AbortController();
       controller = next;
@@ -422,7 +538,7 @@ export function useLocalHistory(
       window.removeEventListener("focus", reload);
       window.removeEventListener("storage", changed);
     };
-  }, [key, version, environment, thread, apply]);
+  }, [key, version, environment, thread, apply, auto]);
 
   if (!snapshot || snapshot.version !== version) return rows;
   const segments = snapshot.data.segments;

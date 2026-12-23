@@ -30,7 +30,7 @@ function desktopRequest(req) {
     names.join(",") === "authorization,content-type";
 }
 
-async function readParams(request) {
+async function readParams(request, decision) {
   check(request.headers["content-type"] === "application/json", "invalid-request");
   check(!request.headers["transfer-encoding"] && Number(request.headers["content-length"]) <= maxRequest,
     "invalid-request");
@@ -41,7 +41,8 @@ async function readParams(request) {
     check(raw.length <= maxRequest, "invalid-request");
   }
   const body = parseRecord(raw);
-  check(isId(body.thread) && isId(body.environment) && Object.keys(body).length === 2,
+  check(isId(body.thread) && isId(body.environment) && Object.keys(body).length === (decision ? 3 : 2) &&
+    (!decision || (typeof body.digest === "string" && /^[0-9a-f]{64}$/.test(body.digest))),
     "invalid-request");
   return body;
 }
@@ -59,14 +60,16 @@ function send(res, code, data) {
 }
 
 // 只为本机桌面构建服务。无文件读取接口，无命令入口，无跨机器服务，客户端不能指定路径。
-export async function openBridge(audit) {
+export async function openBridge(audit, queue = null) {
   const token = randomBytes(32).toString("hex");
   const server = createServer({ requestTimeout: 8000, headersTimeout: 5000 }, async (req, res) => {
     res.setHeader("Cache-Control", "no-store, private");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Vary", "Origin");
+    const decision = req.url === "/reserve" || req.url === "/cancel";
     if (req.headers.host !== "127.0.0.1:" + server.address()?.port ||
-        req.url !== "/history" || !desktopRequest(req)) {
+        !(req.url === "/history" || (queue && (decision || req.url === "/offer"))) ||
+        !desktopRequest(req)) {
       return send(res, 403, { error: "denied" });
     }
     res.setHeader("Access-Control-Allow-Origin", desktopOrigin);
@@ -81,8 +84,28 @@ export async function openBridge(audit) {
     if (req.method !== "POST" || !sameSecret(req.headers.authorization, "Bearer " + token))
       return send(res, 403, { error: "denied" });
     try {
-      const { thread, environment } = await readParams(req);
+      const { thread, environment, digest } = await readParams(req, decision);
       check(environment === audit.environment, "environment");
+      // 这里只允许保存或撤销一次性确认，永远不在运行中的 T3 上执行导入。
+      if (decision) {
+        if (req.url === "/reserve") queue.approve(thread, digest);
+        else queue.cancel(thread, digest);
+        return send(res, 200, { thread, environment, pending: req.url === "/reserve" });
+      }
+      if (req.url === "/offer") {
+        const prior = queue.pending(thread);
+        // 已确认的操作随时可以撤销，即使来源已归档、解除绑定或不再可读。
+        if (prior) {
+          const offer = { digest: prior.digest, turns: prior.turns, messages: prior.messages, pending: true };
+          let payload;
+          try { payload = displayPayload(audit.inspect(thread, environment)); }
+          catch (error) { payload = { segments: [], blockers: [safeCode(error)] }; }
+          return send(res, 200, { thread, environment, ...payload, offer });
+        }
+        const { result, plan } = audit.preview(thread, environment);
+        const offer = plan ? { digest: plan.digest, turns: plan.turns, messages: plan.rows.length, pending: false } : null;
+        return send(res, 200, { thread, environment, ...displayPayload(result), offer });
+      }
       const payload = displayPayload(audit.inspect(thread, environment));
       send(res, 200, { thread, environment, ...payload });
     } catch (error) {
@@ -92,7 +115,8 @@ export async function openBridge(audit) {
   server.maxConnections = 12;
   server.listen({ host: "127.0.0.1", port: 0, exclusive: true });
   await once(server, "listening");
-  const config = { protocol: 1, environment: audit.environment, token, port: server.address().port };
+  const config = { protocol: 1, environment: audit.environment, token, port: server.address().port,
+    ...(queue ? { nativeHistory: true } : {}) };
   return { config, close: () => new Promise(resolve => {
     server.close(resolve);
     server.closeAllConnections();

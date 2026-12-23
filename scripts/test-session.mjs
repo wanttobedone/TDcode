@@ -146,6 +146,10 @@ try {
   await restarted.close();
   checkRequests(3);
   explain("Codex 和 T3 重启后仍按原顺序对齐。三次主动发送共 3 个本地模型请求，补全 0 个");
+  if (process.argv.includes("--persist")) {
+    const { checkNative } = await import("../test/session/native.mjs");
+    await checkNative(s, thread, tags);
+  }
 } finally {
   await s.cleanup();
 }

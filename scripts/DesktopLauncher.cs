@@ -59,6 +59,7 @@ internal static class DesktopLauncher
         }
         // A second click can arrive before Electron has created its first window.
         if (attach || !first) return null;
+        PrepareHistory();
         var info = new ProcessStartInfo(Desktop) {
             WorkingDirectory = Path.GetDirectoryName(Desktop), UseShellExecute = false
         };
@@ -66,15 +67,46 @@ internal static class DesktopLauncher
         return Process.Start(info);
     }
 
-    private static void Serve(Process desktop)
+    private static ProcessStartInfo HiddenNode(string args)
     {
-        var info = new ProcessStartInfo(Node, "start.mjs --desktop") {
+        var info = new ProcessStartInfo(Node, args) {
             WorkingDirectory = Root, UseShellExecute = false,
-            CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
-            RedirectStandardInput = true
+            CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
         };
         info.EnvironmentVariables.Remove("NODE_OPTIONS");
         info.EnvironmentVariables.Remove("NODE_PATH");
+        info.EnvironmentVariables["TDCODE_LAUNCHER"] = "1";
+        return info;
+    }
+
+    private static void PrepareHistory()
+    {
+        int result = 1;
+        try
+        {
+            var path = Path.Combine(Root, @".local\pending-imports");
+            if (!Directory.Exists(path) || Directory.GetFiles(path, "*.json").Length == 0) return;
+            using (var child = Process.Start(HiddenNode("scripts/import-on-start.mjs --pending")))
+            {
+                // Never interrupt a backup or a database transaction to meet a startup timeout.
+                child.WaitForExit();
+                result = child.ExitCode;
+            }
+        }
+        catch (Exception) { }
+        if (result == 0) return;
+        var message = result == 3 ? "T3 后台服务仍在运行，暂未写入。请在完全退出后再从快捷方式打开。"
+            : result == 4 ? "历史已写入，复核未完成。已保留本机备份，请先核对原对话，不要重复导入。"
+            : result == 5 ? "会话状态或内容已变化，暂未写入。请在原对话右键核对并重新确认。"
+            : result == 6 ? "T3 版本已变化，已跳过历史导入。请先更新同步工具。"
+            : "历史导入未完成。请检查存储空间、备份和同步工具，T3 将继续打开。";
+        MessageBox.Show(message, "T3 Code · 同步会话", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private static void Serve(Process desktop)
+    {
+        var info = HiddenNode("start.mjs --desktop");
+        info.RedirectStandardInput = true;
         for (int attempt = 0; attempt < 3 && !desktop.HasExited; attempt++)
         {
             using (Process child = Process.Start(info))

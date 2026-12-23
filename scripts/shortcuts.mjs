@@ -51,7 +51,8 @@ function readLinks(files, launcher = "", icon = "") {
         $s.Save()
         $s = $w.CreateShortcut($file)
       }
-      @{ target=$s.TargetPath; args=$s.Arguments; icon=$s.IconLocation; work=$s.WorkingDirectory }
+      @{ target=$s.TargetPath; args=$s.Arguments; icon=$s.IconLocation; work=$s.WorkingDirectory;
+         description=$s.Description; hotkey=$s.Hotkey; style=$s.WindowStyle }
     }
     ConvertTo-Json -InputObject @($items) -Compress`,
   { TD_LINKS: JSON.stringify(files), TD_LAUNCHER: launcher, TD_ICON: icon }));
@@ -124,7 +125,6 @@ export function manageShortcuts(action, { project, app, paths }) {
     if (action === "install" && item.official && !existsSync(item.original))
       writeFileSync(item.original, item.before, { flag: "wx" });
     item.saved = regular(item.original);
-    if (item.official) assert(item.saved.equals(item.before), "原快捷方式已变更，保留已有备份并停止");
   }
   const originals = readLinks(items.map(item => item.original));
   assert(originals.every(link => same(link.target, app) && !link.args), "备份目标异常");
@@ -133,13 +133,26 @@ export function manageShortcuts(action, { project, app, paths }) {
   if (!existsSync(manifest) && action === "install" && items.every(item => item.official))
     writeFileSync(manifest, hashes, { flag: "wx" });
   assert.equal(regular(manifest).toString(), hashes, "原快捷方式备份校验失败");
+  // 桌面更新可能重新创建开始菜单入口。只有可见属性和目标均不变时才接受新原件。
+  for (const [i, item] of items.entries()) {
+    if (item.official && !item.saved.equals(item.before))
+      assert.deepEqual(links[i], originals[i], "官方入口的目标、参数或属性已变化，保留已有备份并停止");
+  }
 
   if (action === "install" && !items.every(item => item.current)) {
+    // 更新启动器时也按原样保存当下的两枚入口。初次安装的官方备份保持不变。
+    const versions = directory(join(local, "shortcuts-before"));
+    const snapshot = directory(join(versions, hash(items.map(i => hash(i.before)).join("/"))));
+    for (const item of items) {
+      const file = join(snapshot, item.slot + ".lnk");
+      if (!existsSync(file)) writeFileSync(file, item.before, { flag:"wx", flush:true });
+      assert(regular(file).equals(item.before), "更新前的快捷方式备份有误，未修改入口");
+    }
     const staged = [];
     try {
       for (const item of items) {
         const copy = join(backup, "staged-" + randomUUID() + ".lnk");
-        writeFileSync(copy, item.saved, { flag: "wx" });
+        writeFileSync(copy, item.official ? item.before : item.saved, { flag: "wx" });
         staged.push(copy);
       }
       const check = readLinks(staged, launcher, app);
@@ -155,7 +168,7 @@ export function manageShortcuts(action, { project, app, paths }) {
   const changed = [];
   try {
     for (const item of items) {
-      if (action === "restore") item.after = item.saved;
+      if (action === "restore" && !item.official) item.after = item.saved;
       if (!item.after || item.before.equals(item.after)) continue;
       replaceLink(item.file, item.before, item.after);
       changed.push(item);

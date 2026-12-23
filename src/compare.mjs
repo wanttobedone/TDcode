@@ -1,4 +1,5 @@
 import { check, isId } from "./errors.mjs";
+import { excludePersisted } from "./native-plan.mjs";
 
 const assistantPrefix = "message:provider:codex:native-item:";
 const running = new Set(["active", "pending", "preparing", "queued", "running", "starting", "waiting", "streaming"]);
@@ -14,6 +15,10 @@ export function normalizeMessage(message) {
 const tailIssues = new Set(["active", "partial", "overlap", "unknown-item", "empty-turn"]);
 
 export function compareHistory(t3, native) {
+  return excludePersisted(t3, compareWithTail(t3, native));
+}
+
+function compareWithTail(t3, native) {
   const full = compareAll(t3, native);
   if (!full.blockers.length || !full.blockers.every(code => tailIssues.has(code))) return full;
 
