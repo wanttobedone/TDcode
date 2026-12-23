@@ -96,12 +96,13 @@ internal static class DesktopLauncher
         }
         catch (Exception) { }
         if (result == 0) return;
-        var message = result == 3 ? "T3 后台服务仍在运行，暂未写入。请在完全退出后再从快捷方式打开。"
+        var message = result == 3 ? "T3 的独占锁仍被占用，本次未写入。已保留确认，等服务退出后再从快捷方式打开即可。"
             : result == 4 ? "历史已写入，复核未完成。已保留本机备份，请先核对原对话，不要重复导入。"
             : result == 5 ? "会话状态或内容已变化，暂未写入。请在原对话右键核对并重新确认。"
             : result == 6 ? "T3 版本已变化，已跳过历史导入。请先更新同步工具。"
             : result == 7 ? "部分对话已保存，其他对话暂未写入。请右键各条原对话核对同步状态。"
             : result == 8 ? "有一笔写入状态无法确定，已阻止自动重试。请保留本机备份并核对原对话。"
+            : result == 9 ? "无法确认上次 T3 服务已退出，本次未写入。已保留确认，T3 将继续打开。请勿手动删锁或按旧进程号结束任务。"
             : "历史导入未完成。请检查存储空间、备份和同步工具，T3 将继续打开。";
         MessageBox.Show(message, "T3 Code · 同步会话", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }

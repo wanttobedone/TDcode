@@ -1,4 +1,4 @@
-import { existsSync, watch } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
@@ -26,7 +26,7 @@ async function freePort() {
   return port;
 }
 
-export async function openT3(s) {
+export async function openT3(s, previousRuntime) {
   assert(existsSync(join(root, "vendor", "t3code", "apps", "server", "node_modules", "effect")),
     "请先安装隔离测试所需的 T3 服务端依赖");
   const home = s.homes.t3Home;
@@ -35,7 +35,8 @@ export async function openT3(s) {
   assert.equal(s.env.T3CODE_HOME, home);
   assert.equal(s.env.CODEX_HOME, s.homes.codexHome);
   assert.equal(s.env.USERPROFILE, s.dir);
-  assert(!existsSync(ready), "上一个测试进程尚未退出");
+  if (previousRuntime) assert.deepEqual(readFileSync(ready), previousRuntime);
+  else assert(!existsSync(ready), "上一个测试进程尚未退出");
   const port = String(await freePort());
   const proc = s.launch(program, ["--import", teardown, cli, "--no-browser", "--auto-bootstrap-project-from-cwd",
     "--host", "127.0.0.1", "--port", port, "--base-dir", home, s.project],
@@ -47,12 +48,18 @@ export async function openT3(s) {
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("T3 fixture timeout " + safe(errors))), 45000);
-      const check = () => { if (existsSync(ready)) { clearTimeout(timer); resolve(); } };
+      const check = () => {
+        if (!existsSync(ready)) return;
+        if (previousRuntime && readFileSync(ready).equals(previousRuntime)) return;
+        clearTimeout(timer);
+        resolve();
+      };
       proc.once("exit", () => { clearTimeout(timer); reject(new Error("T3 fixture exited " + safe(errors))); });
       watcher.on("change", check);
       check();
     });
   } finally { watcher.close(); }
+  assert.equal(JSON.parse(readFileSync(ready, "utf8")).pid, proc.pid);
   async function command(...args) {
     assert(proc.exitCode === null && existsSync(ready), "只允许使用本轮测试的服务");
     const client = s.launch(program, [cli, ...args, "--base-dir", home, "--json"]);

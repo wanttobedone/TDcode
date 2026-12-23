@@ -62,7 +62,7 @@ try {
   const code = safeCode(error);
   console.error("本机历史操作未完成（" + code + "）。");
   process.exitCode = code === "verify-after-commit" ? 4 : code === "approval-inflight" ? 8 :
-    saved ? 7 : code === "server-running" ? 3 :
+    saved ? 7 : code === "server-running" ? 3 : code === "runtime-uncertain" ? 9 :
     code === "approval-changed" || code === "unsafe-history" ? 5 :
     code === "unsupported-version" ? 6 : 1;
 }

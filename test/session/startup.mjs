@@ -5,9 +5,10 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
   realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { root, pinned } from "../../src/release.mjs";
 
-export function testStartup(s, approve, append) {
+export function testStartup(s, approve, append, previousRuntime) {
   const { dir, env, homes } = s;
   assert.equal(dirname(realpathSync.native(dir)), join(realpathSync.native(root), ".tmp"));
   assert.match(basename(dir), /^fixture-[a-zA-Z0-9_-]{6}$/);
@@ -39,6 +40,7 @@ export function testStartup(s, approve, append) {
   const node = join(root, ".tools", "node_modules", "node-win-x64", "bin", "node.exe");
   const run = flag => execFileSync(node, [script, flag], {
     cwd: project, encoding: "utf8", windowsHide:true,
+    stdio: ["ignore", "pipe", "pipe"],
     env: { ...env, LOCALAPPDATA: local, TDCODE_LAUNCHER: "1" },
   });
   // 只复用已锁定的上游模块，源码和带写权限的所有路径均在本次测试目录中。
@@ -49,7 +51,24 @@ export function testStartup(s, approve, append) {
     append();
     assert.match(run("--check"), /已确认 12 轮、292 条记录/);
     assert(!existsSync(backup));
+    const runtime = join(homes.t3Home, "userdata", "server-runtime.json");
+    const [name] = readdirSync(directory);
+    const approval = readFileSync(join(directory, name));
+    const owner = new DatabaseSync(join(dirname(runtime), "server-owner.sqlite"));
+    try {
+      owner.exec("BEGIN EXCLUSIVE");
+      assert.throws(() => run("--pending"), e => e.status === 3 && e.stderr.includes("server-running"));
+      assert.deepEqual(readFileSync(join(directory, name)), approval);
+      assert(!existsSync(backup));
+    } finally { owner.close(); }
+    writeFileSync(runtime, "{", { flag: "wx" });
+    assert.throws(() => run("--pending"), e => e.status === 9 && e.stderr.includes("runtime-uncertain"));
+    assert.deepEqual(readFileSync(join(directory, name)), approval);
+    assert(!existsSync(backup));
+    // 重现 Windows 上次退出后只剩运行记录的情形。原版 T3 下次启动自行覆盖它。
+    writeFileSync(runtime, previousRuntime);
     assert.match(run("--pending"), /已写入 12 轮/);
+    assert.deepEqual(readFileSync(runtime), previousRuntime);
     assert.deepEqual(readdirSync(directory), []);
     const [folder] = readdirSync(backup);
     assert.match(folder, /^snapshot-[a-zA-Z0-9_-]{6}$/);
@@ -58,7 +77,7 @@ export function testStartup(s, approve, append) {
     assert.equal(applied.repeated, 0);
     assert.equal(run("--pending").trim(), "");
     assert.deepEqual(readdirSync(backup), [folder]);
-    console.log("✓ 启动前脚本在隔离目录核对版本与授权，保存一批，重复启动不再写入");
+    console.log("✓ 运行记录异常时保留确认，旧进程已退出时保存一批，原记录不变，重复启动不再写入");
     return applied;
   } finally {
     assert(lstatSync(vendor).isSymbolicLink() && dirname(vendor) === join(project, "vendor"));

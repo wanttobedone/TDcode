@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -13,11 +14,44 @@ import { loadHistoryWriter } from "./native-store.mjs";
 import { databaseOf, newFolder, privateFolder, sequenceOf, snapshotHome, verifyDatabase,
   verifyImport } from "./native-backup.mjs";
 
+// Windows 退出后可能留下 server-runtime.json。只在已拿到独占锁后检查这份记录，
+// 不删除它。若进程号已复用，沿用 T3 legacyServerOwner.ts 的一秒时间容差。
+function previousProcessExited({ version, pid, port, startedAt, origin, ownerId }) {
+  const recorded = typeof startedAt === "string" ? Date.parse(startedAt) : NaN;
+  if (version !== 1 || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
+      !Number.isInteger(port) || port <= 0 || port > 65535 || !Number.isFinite(recorded) ||
+      typeof origin !== "string" || !origin || (ownerId !== undefined &&
+        (typeof ownerId !== "string" || !ownerId))) return false;
+  // 信号 0 只检查进程是否存在。拒绝访问或未知错误不算退出。
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  if (process.platform !== "win32" || !process.env.SystemRoot) return false;
+  const shell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "(Get-Process -Id " + pid + " -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')"], {
+    windowsHide: true, timeout: 2000, maxBuffer: 16384, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 && Date.parse(result.stdout.trim()) > recorded + 1000;
+}
+
+// 保存本次独占期间的文件标识和原文，备份后、提交前及恢复前都要保持一致。
+function runtimeSnapshot(path) {
+  try {
+    const s = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!s) return null;
+    check(s.isFile() && s.nlink === 1n && s.size <= 65536n &&
+      realpathSync.native(path) === resolve(path), "runtime-uncertain");
+    return { stamp: [s.dev, s.ino, s.birthtimeNs, s.mtimeNs, s.ctimeNs, s.size].join("/"),
+      bytes: readFileSync(path) };
+  } catch { check(false, "runtime-uncertain"); }
+}
+
 // v0.1.17 的 serverOwnership.ts 用这个独立的 SQLite 文件协调服务归属。
 // 不创建、不删除锁文件，也不因进程名相似而停止任何服务。
 export async function withOwner(home, work) {
   const file = databaseOf(home);
   const lock = join(dirname(file), "server-owner.sqlite");
+  const runtime = join(dirname(file), "server-runtime.json");
   for (const path of [file, lock]) {
     check(lstatSync(path).isFile() && realpathSync.native(path) === resolve(path) &&
       lstatSync(path).nlink === 1, "bad-path");
@@ -34,9 +68,20 @@ export async function withOwner(home, work) {
       if ([5, 6].includes(err?.errcode)) check(false, "server-running");
       throw err;
     }
-    const owned = () => stamp(file) === identity[0] && stamp(lock) === identity[1] &&
-      !existsSync(join(dirname(file), "server-runtime.json"));
-    check(owned(), "server-running");
+    const previous = runtimeSnapshot(runtime);
+    if (previous) {
+      let state;
+      try { state = parseRecord(new TextDecoder("utf-8", { fatal: true }).decode(previous.bytes)); }
+      catch { check(false, "runtime-uncertain"); }
+      check(previousProcessExited(state), "runtime-uncertain");
+    }
+    const owned = () => {
+      try {
+        return stamp(file) === identity[0] && stamp(lock) === identity[1] &&
+          isDeepStrictEqual(runtimeSnapshot(runtime), previous);
+      } catch { return false; }
+    };
+    check(owned(), "runtime-uncertain");
     return await work({ file, owned });
   } finally { db.close(); }
 }

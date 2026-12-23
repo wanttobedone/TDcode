@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { join } from "node:path";
-import { appendFileSync, realpathSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { readSnapshot, readT3Snapshot } from "../../src/t3-read.mjs";
 import { locateSession } from "../../src/codex-read.mjs";
 import { createAudit } from "../../src/audit.mjs";
@@ -125,6 +125,7 @@ export async function checkNative(s, thread, tags) {
   assert.deepEqual(s.requests.at(-1), tags.concat(more.slice(0, 3)));
   assert.equal(s.requests.length, 5);
   assert.equal(audit().plan(thread).rows.length, 0);
+  const previousRuntime = readFileSync(join(t3Home, "userdata", "server-runtime.json"));
   await next.close();
   console.log("✓ 再补第四轮、重启后在原对话发送第五轮，历史顺序无重复，五次主动发送仅五次本地模型请求");
   const final = marker();
@@ -134,7 +135,8 @@ export async function checkNative(s, thread, tags) {
   assert.equal(batch.rows.length, 292);
   let history;
   if (process.argv.includes("--desktop")) {
-    history = testStartup(s, directory => nativeQueue(directory, audit()).approve(thread, batch.digest), later);
+    history = testStartup(s, directory => nativeQueue(directory, audit()).approve(thread, batch.digest),
+      later, previousRuntime);
   } else {
     queue.approve(thread, batch.digest);
     later();
@@ -148,7 +150,7 @@ export async function checkNative(s, thread, tags) {
   assert.equal(all.messages.filter(m => m.text === final).length, 1);
   assert(!all.messages.some(m => /确认后新增的轮次|PRIVATE_ARGUMENT|NEVER_EXECUTE|PRIVATE_TOOL_OUTPUT/.test(m.text)));
   assert.equal(all.items.at(-1).text, final);
-  const large = await openT3(s);
+  const large = await openT3(s, process.argv.includes("--desktop") ? previousRuntime : undefined);
   if (process.argv.includes("--desktop")) await large.render(thread, tags.concat([more[0], final]), true);
   await large.close();
   assert.equal(s.requests.length, 5);
