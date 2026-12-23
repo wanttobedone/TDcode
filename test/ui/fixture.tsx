@@ -94,10 +94,10 @@ function harmless(el) {
     "补充记录带入了事件属性");
   expect(!("unsafe" in window), "补充记录执行了脚本");
 }
-async function mount() {
+async function mount(keepPreference = false) {
   await setLocale("en");
   appAtomRegistry.set(hostEnvironmentIdAtom, environmentId);
-  for (const key of Object.keys(localStorage)) if (key.startsWith("local-history.v1.")) localStorage.removeItem(key);
+  if (!keepPreference) for (const key of Object.keys(localStorage)) if (key.startsWith("local-history.v1.")) localStorage.removeItem(key);
   const router = createRouter({ routeTree: createRootRoute({ component: Fixture }),
     history: createMemoryHistory({ initialEntries: ["/"] }), disableGlobalCatchBoundary: true });
   await router.load();
@@ -356,5 +356,31 @@ async function verifyFormats() {
   sameAsNative(localReply, nativeReply, "本机周报");
   document.title = "passed";
 }
-void (new URLSearchParams(location.search).has("formats") ? verifyFormats() : verify())
+async function verifyRecovery() {
+  // 读取上一个窗口留下的启用标记。当前窗口和后端都没有先前的内存快照。
+  await mount(true);
+  const restored = () => entries().length === 5 && text().includes("恢复后的完整答复");
+  await ready(restored, "自动恢复上次对话");
+  const expected = ["第 1 轮完成","中断后已继续","昨天的实验","恢复后的完整答复","第 4 轮完成"];
+  const positions = expected.map(value => text().indexOf(value));
+  expect(positions.every((p,i) => p >= 0 && (!i || p > positions[i-1])), "接续记录位置");
+  expect(!bar() && !text().includes("未结束的提问") && !text().includes("边界未确认的回复"), "只展示已确认的前段");
+  await sync();
+  expect(restored() && toasts.at(-1).includes("后续暂未显示"), "部分同步有明确提示");
+  const real = window.fetch;
+  window.fetch = async () => new Response(null, {status:404});
+  await sync();
+  await nextFrame();
+  expect(restored() && toasts.at(-1).includes("未连接到同步工具"), "临时断线保留当前已显示的记录");
+  window.fetch = async url => String(url).endsWith("/history")
+    ? Response.json({error:"no-binding"}, {status:409}) : real(url);
+  await sync();
+  await ready(() => !entries().length, "绑定失效立即清除旧快照");
+  window.fetch = real;
+  await sync();
+  await ready(restored, "重新核对后恢复且无重复");
+  document.title = "passed";
+}
+const mode = new URLSearchParams(location.search);
+void (mode.has("formats") ? verifyFormats() : mode.has("recovery") ? verifyRecovery() : verify())
   .catch(e => { console.error(String(e?.stack ?? e).slice(0, 900)); document.title = "failed"; });

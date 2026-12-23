@@ -76,6 +76,11 @@ async function run() {
     turn(3, { user: "从桌面继续", answer: "黄色便签上记录了第二组的结果。<img src=x>" }) +
     turn(4, { user: "回到原对话，下一步呢？" }) });
   f.project(4, 2, { user: "回到原对话，下一步呢？" });
+  const resumed = fixture(null, { extra: turn(2, { user:"昨天的实验", rich:true, open:true }) +
+    turn(3, { resume:true, answer:"恢复后的完整答复" }) +
+    turn(4, { user:"回到原对话，下一步呢？" }) +
+    turn(5, { user:"未结束的提问", open:true }) + turn(6, { answer:"边界未确认的回复" }) });
+  resumed.project(4, 2, { user:"回到原对话，下一步呢？" });
   const formats = fixture(null, { extra: turn(2, { user: ask, answer: weekly }) +
     turn(3, { user: "核对引用的素材", answer: assets }) + turn(4, { user: "附上完整采样记录", answer: archive }) +
     turn(5, { user: ask, answer: weekly }) });
@@ -86,6 +91,7 @@ async function run() {
   const rounds = [
     { name: "保留 Origin", data: f, minimum: 3, shot: image },
     { name: "正式主窗口请求头", data: f, minimum: 3, production: true },
+    { name: "中断后续聊、重开和保留前段", data: resumed, minimum: 3, production:true, query:"?recovery" },
     { name: "原生格式、安全和长文本", data: formats, minimum: 1, query: "?formats", shot: image.replace(/\.png$/, "-formats.png") },
   ].map(round => ({ ...round, original: hash(round.data) }));
   const runtime = join(home, "test-build");
@@ -191,6 +197,7 @@ async function run() {
     cleanup?.();
     if (bridge) await bridge.close();
     f.dispose();
+    resumed.dispose();
     formats.dispose();
   }
 }

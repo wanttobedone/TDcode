@@ -78,6 +78,16 @@ function parseItem(record, payload, turn, state) {
   });
 }
 
+// Codex 恢复中断的任务时可能直接开启新轮次，旧轮次没有 turn_aborted。
+// 只认新轮次自身的明确恢复标记。时间差、下一条消息和普通 task_started 都不能替代它。
+function resumesInterruptedTask(p, nativeId) {
+  const attribution = p.turn_attribution;
+  return attribution?.turn_trigger === "resume_interrupted_task" &&
+    attribution.turn_id === p.turn_id && attribution.root_turn_id === p.turn_id &&
+    p.root_turn_id === p.turn_id && attribution.parent_turn_id === null &&
+    (p.thread_id === undefined || p.thread_id === nativeId);
+}
+
 // 一个可见条目只采用 item_completed。response_item 与 task_complete 不是额外消息。
 function accept(record, state, nativeId) {
   const p = record.payload;
@@ -95,6 +105,9 @@ function accept(record, state, nativeId) {
   if (record.type === "session_meta") state.anomalies.add("replaced");
   if (record.type === "history_base") state.anomalies.add("incomplete");
   if (!p) return;
+  const prior = state.index.get(p.turn_id);
+  // 被接续的旧轮次若又出现写入，撤销推断，整次核查作废。
+  check(!(prior?.status === "interrupted" && prior.end === null), "overlap");
   if (record.type === "response_item" && p.type === "function_call" &&
       phases.has(p.name) && isId(p.call_id)) {
     state.calls.set(p.call_id, phases.get(p.name));
@@ -104,14 +117,19 @@ function accept(record, state, nativeId) {
   if (/revert|fork|rollback|rolled_back|rewind/i.test(p.type)) state.anomalies.add("branch");
   if (p.type === "task_started") {
     check(isId(p.turn_id) && !state.index.has(p.turn_id), "duplicate-turn");
-    if (state.active) state.anomalies.add("overlap");
+    if (state.active) {
+      if (resumesInterruptedTask(p, nativeId)) {
+        // 保留已落盘条目，不用新轮次的开始时间冒充旧轮次的结束时间。
+        state.active.status = "interrupted";
+      } else state.anomalies.add("overlap");
+    }
     const turn = { id: p.turn_id, start: record.timestamp, end: null, status: "open",
       messages: [], excluded: Object.create(null), unrecognized: false };
     state.turns.push(turn);
     state.index.set(turn.id, turn);
     state.active = turn;
   } else if (p.type === "task_complete" || p.type === "turn_aborted") {
-    const turn = state.index.get(p.turn_id);
+    const turn = prior;
     check(turn && state.active === turn, "missing-turn");
     turn.status = p.type === "task_complete" ? "completed" : "interrupted";
     turn.end = record.timestamp;
@@ -121,7 +139,7 @@ function accept(record, state, nativeId) {
     state.active = null;
   } else if (p.type === "item_completed") {
     check(p.thread_id === nativeId, "wrong-session");
-    const turn = state.index.get(p.turn_id);
+    const turn = prior;
     check(turn && state.active === turn, "missing-turn");
     parseItem(record, p, turn, state);
   }

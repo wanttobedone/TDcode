@@ -35,15 +35,17 @@ export const line = (type, payload, at = stamp(0)) =>
 export const meta = (opts = {}) => line("session_meta", { id: nativeId, history_mode: "paginated", ...opts });
 export function turn(n, options = {}) {
   const { user = "继续上次的实验", answer = "第 " + n + " 轮完成", interrupted = false,
-    rich = false, open = false, unknown = false, client = userId(n), messageId = "msg_" + n } = options;
+    rich = false, open = false, resume = false, unknown = false, client = userId(n), messageId = "msg_" + n } = options;
   const lines = [];
   const id = "turn-" + n;
   const add = (type, payload) => lines.push(line(type, payload, stamp(n, lines.length)));
   const event = (type, rest = {}) => add("event_msg", { type, turn_id: id, ...rest });
   const item = data => event("item_completed", { thread_id: nativeId, item: data });
   const text = value => [{ type: "Text", text: value }];
-  event("task_started");
-  item({ type: "UserMessage", id: "input_" + n, client_id: client, content: [
+  event("task_started", resume ? { root_turn_id: id, turn_attribution: {
+    turn_trigger: "resume_interrupted_task", turn_id: id, root_turn_id: id, parent_turn_id: null,
+  } } : {});
+  if (!resume) item({ type: "UserMessage", id: "input_" + n, client_id: client, content: [
     ...text(user), ...(rich ? [{ type: "image", url: "https://invalid.example/never-load" }] : []),
   ] });
   if (rich) {

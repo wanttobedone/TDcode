@@ -10,7 +10,32 @@ export function normalizeMessage(message) {
   return { ...message, key };
 }
 
+// 只允许截断尚未确认的日志尾部。回滚、身份冲突、文件替换等全局问题仍然阻止显示。
+const tailIssues = new Set(["active", "partial", "overlap", "unknown-item", "empty-turn"]);
+
 export function compareHistory(t3, native) {
+  const full = compareAll(t3, native);
+  if (!full.blockers.length || !full.blockers.every(code => tailIssues.has(code))) return full;
+
+  const shared = new Set(t3.turns.map(t => t.nativeId));
+  let pending = native.turns.findIndex(t => t.status === "open" ||
+    (!shared.has(t.id) && (t.unrecognized || !t.messages.length)));
+  if (pending < 0 && !native.partial) return full;
+  // 缺失结束标记的轮次和它的恢复轮次一起确认，避免提前显示半段任务。
+  while (pending > 0 && native.turns[pending - 1].status === "interrupted" &&
+         native.turns[pending - 1].end === null) pending--;
+  // 用同一份完整 T3 快照重新核对。若 T3 也在运行，或需要尾部的边界，仍然不能展示。
+  const earlier = compareAll(t3, {
+    ...native,
+    turns: pending < 0 ? native.turns : native.turns.slice(0, pending),
+    partial: false,
+    warnings: native.warnings.filter(code => code !== "overlap" || pending < 0),
+  });
+  if (earlier.blockers.length || !earlier.segments.length) return full;
+  return { ...full, segments: earlier.segments, prefixOnly: true };
+}
+
+function compareAll(t3, native) {
   const { binding, runs, turns, items, messages } = t3;
   check(binding.nativeId === native.nativeId, "wrong-session");
   const blockers = new Set(native.warnings);

@@ -89,7 +89,8 @@ async function run() {
         win.webContents.reloadIgnoringCache();
         await loaded;
       }
-      if (!i) {
+      // 第二次由全新的 Electron 和读取服务进程打开同一条对话，不点菜单。
+      if (!i && tags.length === 4) {
         const ready = await win.webContents.executeJavaScript(`(async thread => {
           const find = () => Array.from(document.querySelectorAll("[data-sidebar-row]"))
             .find(row => row.getAttribute("data-sidebar-row").endsWith(thread));
@@ -150,7 +151,11 @@ async function run() {
       assert(status.visible && !status.bar);
       assert(status.anchors.every((v, j) => !j || v > status.anchors[j-1]));
       assert(calls > previousCalls, "本次加载未重新读取历史");
-      if (!i) {
+      if (!i && tags.length === 6) {
+        assert.equal(menus.length, 0);
+        console.log("✓ 桌面进程和读取服务重启后，原对话自动恢复先前补充的问答，无需再次点击");
+      }
+      if (!i && tags.length === 4) {
         const before = calls;
         await win.webContents.executeJavaScript(`document.querySelector("[data-thread-title-chevron]").closest("button").click()`);
         const deadline = Date.now() + 5000;
@@ -183,6 +188,7 @@ async function run() {
       assert.deepEqual(copied, [tags[2], reply]);
     }
     assert(calls >= 2);
+    session.defaultSession.flushStorageData();
     policy.verify();
     console.log("✓ 正式前端两次加载同一测试对话，" + tags.length + " 条消息按顺序可见，原生气泡、标题、表格、等宽代码和复制原文均通过");
     console.log("  外部网络已拦截，发起过外部访问的主机数 " + attempts.size);

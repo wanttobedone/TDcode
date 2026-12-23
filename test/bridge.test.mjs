@@ -72,7 +72,9 @@ test("explicit origins, token, route, method, environment and parameters are che
   f.append(turn(3, { open: true }));
   const blocked = await (await query()).json();
   assert(blocked.blockers.includes("active"));
-  assert.deepEqual(blocked.segments, []);
+  assert.equal(blocked.prefixOnly, true);
+  assert.deepEqual(blocked.segments, data.segments);
+  assert(!JSON.stringify(blocked.segments).includes("turn-3"));
 });
 
 test("packaged desktop can omit Origin only with stripped fetch metadata and valid authentication", async t => {

@@ -14,6 +14,7 @@ export function summarize(result) {
   const last = result.lastCommon;
   return {
     state: result.blockers.length ? "hold" : all.length ? "preview" : "no-new-turns",
+    ...(result.prefixOnly ? { prefixOnly: true } : {}),
     blockers: result.blockers,
     common: last && { idTail: last8(last.id), role: last.role, at: last.at, characters: last.characters },
     t3: result.t3, source: result.source, review: result.review,
@@ -41,10 +42,15 @@ export function renderPreview(result) {
     r.common ? `最后共同消息  ${dateTime(r.common.at)}  …${r.common.idTail}  ${r.common.characters} 字符`
       : "尚未定位共同消息",
     `待比对补充记录  ${r.total.turns} 轮 / ${r.total.messages} 个消息条目`,
-    ...r.turns.map(t => `  ${dateTime(t.start)} – ${dateTime(t.end).slice(11)}  ${t.status === "completed" ? "完成" : "中断"}  ${t.messages} 条${t.finalTail ? "  …" + t.finalTail : ""}`),
+    ...r.turns.map(t => {
+      const ending = t.end === null ? "中断后已继续，结束时间未记录"
+        : `– ${dateTime(t.end).slice(11)}  ${t.status === "completed" ? "完成" : "中断"}`;
+      return `  ${dateTime(t.start)} ${ending}  ${t.messages} 条${t.finalTail ? "  …" + t.finalTail : ""}`;
+    }),
     `包括 ${r.total.progress} 条进度、${r.total.question} 个问题卡和 ${r.total.notice} 条通知。另有 ${r.total.attachments} 个附件引用、${r.total.otherItems} 个非消息条目。`,
     `共有轮次中，${r.review.noClientId} 条用户侧记录无共同编号，${r.review.differences} 条同编号正文不同，${r.review.t3Only} 条助手消息仅见于 T3。`,
-    r.blockers.length ? `暂不合并  ${r.blockers.join(", ")}` : "只读预览完成，未改动两端记录。",
+    r.prefixOnly ? `仅显示前面已核对的轮次，后续暂停  ${r.blockers.join(", ")}`
+      : r.blockers.length ? `暂不合并  ${r.blockers.join(", ")}` : "只读预览完成，未改动两端记录。",
   ];
   return lines.join("\n");
 }
@@ -65,7 +71,8 @@ function replyText(text) {
 export function displayPayload(result) {
   check(Array.isArray(result.blockers), "bad-record");
   const payload = { blockers: result.blockers, segments: [], review: result.review };
-  if (result.blockers.length) return payload;
+  if (result.blockers.length && !result.prefixOnly) return payload;
+  if (result.prefixOnly) payload.prefixOnly = true;
   payload.segments = result.segments.map(s => ({
     after: s.after, before: s.before,
     turns: s.turns.map(t => ({

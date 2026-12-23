@@ -22,12 +22,18 @@ type Entry = {
 type Turn = {
   id: string;
   start: string;
-  end: string;
+  end: string | null;
   status: "completed" | "interrupted";
   messages: Entry[];
 };
 type Segment = { after: string; before: string | null; turns: Turn[] };
-type Snapshot = { thread: string; environment: string; segments: Segment[]; blockers: string[] };
+type Snapshot = {
+  thread: string;
+  environment: string;
+  segments: Segment[];
+  blockers: string[];
+  prefixOnly?: boolean;
+};
 type Controls = {
   progress: boolean;
   progressCount: number;
@@ -38,7 +44,7 @@ type Note = {
   phase: Phase;
   attachments: number;
   startOfGap: boolean;
-  interrupted: boolean;
+  interruption: "resumed" | "stopped" | null;
   controls?: Controls;
 };
 type HistoryRow = Extract<MessagesTimelineRow, { kind: "message" }> & { localRecord: Note };
@@ -78,7 +84,12 @@ function recordRow(turn: Turn, visible: Entry[], index: number, startOfGap: bool
       phase: event.phase,
       attachments: event.attachments,
       startOfGap,
-      interrupted: index === 0 && turn.status === "interrupted",
+      interruption:
+        index === 0 && turn.status === "interrupted"
+          ? turn.end === null
+            ? "resumed"
+            : "stopped"
+          : null,
     },
   };
 }
@@ -159,11 +170,16 @@ const errorText: Record<string, string> = {
   incomplete: msg("会话历史不完整，已暂停合并"),
   "missing-turn": msg("部分轮次缺少起止记录，已暂停合并"),
   "bad-record": msg("无法解析本地记录，已暂停合并"),
-  overlap: msg("检测到同时写入的轮次，已暂停合并"),
+  overlap: msg("部分轮次的起止记录无法对应，已暂停合并"),
   database: msg("本地数据库不可用或格式已变化"),
 };
 
 type Result = { data: Snapshot; error?: never } | { data?: never; error: string };
+
+// 当前窗口短暂断线时保留同一对话先前显示的结果。绑定变化或内容冲突必须清空。
+function shouldReplace(result: Result) {
+  return !!result.data || !["offline", "busy", "source-changed"].includes(result.error);
+}
 
 async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Result> {
   const conf = await fetch("/local-history.json", {
@@ -204,7 +220,18 @@ async function loadRecord(ref: ScopedThreadRef, signal: AbortSignal): Promise<Re
     !Array.isArray(body.blockers)
   )
     return { error: "database" };
-  if (body.blockers.length) return { error: body.blockers[0] };
+  if (
+    body.blockers.length &&
+    !(
+      body.prefixOnly === true &&
+      body.segments.length > 0 &&
+      body.blockers.every((code: string) =>
+        ["active", "partial", "overlap", "unknown-item", "empty-turn"].includes(code),
+      )
+    )
+  ) {
+    return { error: body.blockers[0] };
+  }
   return { data: body as Snapshot };
 }
 
@@ -299,7 +326,7 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
     for (const view of views) {
       if (view.key !== key) continue;
       visible = true;
-      missing = view.apply(result.data) || missing;
+      if (shouldReplace(result)) missing = view.apply(result.data) || missing;
     }
     if (!result.data) {
       toastManager.add({
@@ -310,6 +337,15 @@ export async function syncLocalHistory(ref: ScopedThreadRef, m: M) {
       return;
     }
     const count = result.data.segments.reduce((n, s) => n + s.turns.length, 0);
+    if (result.data.prefixOnly) {
+      toastManager.add({
+        type: "warning",
+        title: m(msg`已核对前 ${{ count }} 轮补充记录，后续暂未显示`),
+        description: m(errorText[result.data.blockers[0] ?? ""] ?? msg("后续记录尚未确认")),
+        timeout: 4500,
+      });
+      return;
+    }
     const title = !count
       ? m(msg("未发现需要补充的整轮对话"))
       : !visible
@@ -366,7 +402,7 @@ export function useLocalHistory(
       const name = await pref;
       if (next.signal.aborted || !enabled(key, name)) return;
       const result = await requestHistory(ref, next.signal);
-      if (!next.signal.aborted) apply(result.data);
+      if (!next.signal.aborted && shouldReplace(result)) apply(result.data);
     };
     const changed = async (event: StorageEvent) => {
       if (event.key !== (await pref) || !views.has(view)) return;
@@ -413,11 +449,16 @@ export function useLocalHistory(
 // 每段补充只标明一次来源。正文、气泡、复制按钮和时间都由 T3 生成。
 export function LocalRecordNote({ note }: { note: Note }) {
   const gt = useGT();
-  const { phase, attachments, startOfGap, interrupted, controls } = note;
-  const label = interrupted ? gt`Codex 本地 · 已中断` : gt`Codex 本地`;
+  const { phase, attachments, startOfGap, interruption, controls } = note;
+  const label =
+    interruption === "resumed"
+      ? gt`Codex 本地 · 中断后已继续`
+      : interruption === "stopped"
+        ? gt`Codex 本地 · 已中断`
+        : gt`Codex 本地`;
   return (
     <>
-      {startOfGap || interrupted ? (
+      {startOfGap || interruption ? (
         <div
           className="mb-3 flex items-center gap-2 px-1 text-xs text-muted-foreground"
           data-thread-find-ignore=""

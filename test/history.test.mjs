@@ -96,6 +96,114 @@ test("a held snapshot never acquires messages from a later read", t => {
   assert.deepEqual(next.turns.map(r => r.status), ["completed", "interrupted", "completed"]);
 });
 
+test("an explicit Codex resume preserves completed items without inventing a finish time or a second prompt", t => {
+  const f = fixture(t, { extra: turn(2, { open: true, rich: true }) });
+  const audit = createAudit(f.homes);
+  const read = createReader();
+  const before = read(f.log, nativeId);
+  assertHeld(audit.inspect(thread), "active");
+  const resumed = turn(3, { resume: true });
+  const split = resumed.indexOf("\n") + 1;
+  f.append(resumed.slice(0, split));
+  const during = audit.inspect(thread);
+  assert.deepEqual(during.blockers, ["active"]);
+  assert.deepEqual(displayPayload(during).segments, []);
+  f.append(resumed.slice(split) + turn(4));
+  const pre = bytes(f);
+  const result = audit.inspect(thread);
+  assert.deepEqual(result.blockers, []);
+  const turns = displayPayload(result).segments[0].turns;
+  assert.deepEqual(turns.map(r => [r.id, r.status, r.messages.length]),
+    [["turn-2", "interrupted", 5], ["turn-3", "completed", 1], ["turn-4", "completed", 2]]);
+  assert.equal(turns[0].end, null);
+  assert.deepEqual(turns[1].messages.map(m => m.phase), ["final"]);
+  assert.equal(turns[1].messages[0].text, "第 3 轮完成");
+  assert.equal(summarize(result).total.input, 2);
+  assert.match(renderPreview(result), /中断后已继续/);
+  assert.doesNotMatch(renderPreview(result), /1970|08:00:00/);
+  assert.deepEqual(read(f.log, nativeId).turns.map(r => r.status),
+    ["completed", "interrupted", "completed", "completed"]);
+  assert.equal(before.turns.at(-1).status, "open");
+  assert.equal(audit.inspect(thread).source.parsedBytes, 0);
+  assert.deepEqual(displayPayload(result), displayPayload(inspect(f)));
+  assert.deepEqual(bytes(f), pre);
+});
+
+test("ordinary starts, unrelated resume metadata and interleaved writes stay blocked", t => {
+  const open = turn(2, { open: true });
+  const resumed = turn(3, { resume: true });
+  for (const alter of [
+    p => { p.turn_attribution.turn_trigger = "composer"; },
+    p => { p.turn_attribution.turn_id = "turn-2"; },
+    p => { p.turn_attribution.root_turn_id = "turn-2"; },
+    p => { p.turn_attribution.parent_turn_id = "turn-2"; },
+    p => { p.root_turn_id = "other"; },
+    p => { p.thread_id = "other"; },
+  ]) {
+    const [start, ...rest] = resumed.split("\n");
+    const record = JSON.parse(start);
+    alter(record.payload);
+    const f = fixture(t, { extra: open + [JSON.stringify(record), ...rest].join("\n") });
+    assertHeld(inspect(f), "overlap");
+  }
+  const late = line("event_msg", { type:"item_completed", thread_id:nativeId, turn_id:"turn-2",
+    item:{ type:"UserMessage", id:"late", content:[{type:"text", text:"迟到的条目"}] } });
+  const f = fixture(t, { extra: open + resumed });
+  const audit = createAudit(f.homes);
+  assert.deepEqual(audit.inspect(thread).blockers, []);
+  f.append(late);
+  assert.throws(() => audit.inspect(thread), { code:"overlap" });
+  assert.throws(() => inspect(f), { code:"overlap" });
+});
+
+test("reopening after a new ambiguous tail rechecks the earlier history and excludes all later turns", t => {
+  for (const [tail, issue] of [
+    [turn(4, { open:true }), "active"],
+    [turn(4, { open:true }) + turn(5), "overlap"],
+    [turn(4, { open:true }) + turn(5, { resume:true, open:true }), "active"],
+    [turn(4, { unknown:true }) + turn(5), "unknown-item"],
+    [turn(4).slice(0, -3), "partial"],
+    ['{"timestamp":', "partial"],
+  ]) {
+    const f = fixture(t, { extra: turn(2) + turn(3, { interrupted:true }) });
+    const audit = createAudit(f.homes);
+    const original = displayPayload(audit.inspect(thread));
+    f.append(tail);
+    const warm = audit.inspect(thread);
+    const cold = inspect(f);
+    for (const result of [warm, cold]) {
+      assert(result.blockers.includes(issue));
+      assert.equal(summarize(result).prefixOnly, true);
+      assert.equal(displayPayload(result).prefixOnly, true);
+      assert.deepEqual(displayPayload(result).segments, original.segments);
+    }
+    // 未换行的半条记录不推进读取位置，下次只会重读这一部分。
+    assert.equal(audit.inspect(thread).source.parsedBytes, Buffer.byteLength(tail.slice(tail.lastIndexOf("\n") + 1)));
+  }
+});
+
+test("a partial result cannot bypass changed ownership, rollback, duplicate IDs, active T3 or a missing right anchor", t => {
+  const f = fixture(t, { extra: turn(2) + turn(3, { open:true }) + turn(4) });
+  const native = createReader()(f.log, nativeId);
+  for (const [alter, issue] of [
+    [s => { s.binding.status = "active"; }, "active"],
+    [s => { s.messages[0].streaming = true; }, "active"],
+    [s => { s.runs[0].status = "rolled_back"; }, "branch"],
+    [s => { s.turns[0].nativeId = "other"; }, "alignment"],
+  ]) {
+    const snapshot = readT3Snapshot(f.homes.t3Home, thread);
+    alter(snapshot);
+    assertHeld(compareHistory(snapshot, native), issue);
+  }
+  f.project(4, 2);
+  assertHeld(inspect(f), "overlap");
+  const duplicate = fixture(t, { extra: turn(2) + turn(3, { open:true }) + turn(4, {messageId:"msg_2"}) });
+  assertHeld(inspect(duplicate), "duplicate-id");
+  const reverted = fixture(t, { extra: turn(2) + turn(3, { open:true }) +
+    line("event_msg", { type:"thread_rolled_back", num_turns:1 }) });
+  assertHeld(inspect(reverted), "branch");
+});
+
 test("a large item may cross several buffers; the last line is read only when complete", t => {
   const answer = "甲乙🌐".repeat(150000);
   const data = turn(2, { answer });
@@ -238,6 +346,8 @@ test("CLI emits a redacted preview only and distinguishes pending from failure",
   const pending = cli(thread);
   assert.equal(pending.status, 2);
   assert.equal(JSON.parse(pending.stdout).state, "hold");
+  assert.equal(JSON.parse(pending.stdout).prefixOnly, true);
+  assert.doesNotMatch(pending.stdout, /DO_NOT_OUTPUT/);
   const failed = cli("absent");
   assert.equal(failed.status, 1);
   assert.equal(JSON.parse(failed.stderr).code, "no-thread");
